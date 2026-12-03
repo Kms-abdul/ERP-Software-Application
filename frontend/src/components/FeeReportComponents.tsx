@@ -38,6 +38,9 @@ interface ReportProps {
     forcedStatus?: 'A' | 'I' | 'All';
     forcedConcession?: boolean;
     singleDayOnly?: boolean;
+    singleRowExcel?: boolean;
+    reportTitle?: string;
+    exportFilePrefix?: string;
 }
 // --------------------------------------------------------------------------
 // Date Formatting Helper
@@ -470,14 +473,20 @@ const FullReceiptsTable: React.FC<{
 // Download Utilities
 // --------------------------------------------------------------------------
 
-const downloadExcelReport = (receipts: any[], filename: string) => {
+const downloadExcelReport = (
+    receipts: any[],
+    filename: string,
+    options?: { singleRowPerReceipt?: boolean }
+) => {
     if (!receipts?.length) return;
 
     const excelData: any[] = [];
     let sno = 1;
 
     receipts.forEach((r: any) => {
-        const lineItems: any[] | null = (r.line_items && r.line_items.length > 0) ? r.line_items : null;
+        const lineItems: any[] | null = (!options?.singleRowPerReceipt && r.line_items && r.line_items.length > 0)
+            ? r.line_items
+            : null;
         const transId = r.mode === 'Cheque'
             ? `Chq: ${r.cheque_no || '-'} | ${r.bank_name || '-'} | ${r.cheque_date || '-'}`
             : (r.transaction_id || '-');
@@ -510,7 +519,18 @@ const downloadExcelReport = (receipts: any[], filename: string) => {
                 });
             });
         } else {
-            // Fallback: single row per receipt (no line_items present)
+            // Single row per receipt (used for Recon Report or when no line_items present)
+            const allowedFeeTypeStrs = r.fee_type_str
+                ? new Set(String(r.fee_type_str).split(', ').map((s: string) => s.trim()))
+                : null;
+            const installmentsList = Array.isArray(r.line_items)
+                ? Array.from(new Set(
+                    r.line_items
+                        .filter((item: any) => !allowedFeeTypeStrs || !item.fee_type_str || allowedFeeTypeStrs.has(String(item.fee_type_str).trim()))
+                        .map((item: any) => item.installment_name)
+                        .filter((name: any) => Boolean(name && String(name).trim()))
+                ))
+                : [];
             excelData.push({
                 "S.No": sno++,
                 "Student": r.student_name,
@@ -520,12 +540,12 @@ const downloadExcelReport = (receipts: any[], filename: string) => {
                 "AcademicYear": r.academic_year || '',
                 "ReceiptNo": r.receipt_no,
                 "FeeType": r.fee_type_str || '-',
-                "Installment": '-',
-                "TotalAmount": r.gross_amount || r.amount || 0,
-                "Concession": r.concession || 0,
-                "Payable": r.net_payable || r.amount || 0,
-                "Paid": r.amount_paid || r.amount || 0,
-                "Due": r.due_amount || 0,
+                "Installment": installmentsList.length > 0 ? installmentsList.join(', ') : '-',
+                "TotalAmount": r.gross_amount ?? r.amount ?? 0,
+                "Concession": r.concession ?? 0,
+                "Payable": r.net_payable ?? r.amount ?? 0,
+                "Paid": r.amount_paid ?? r.amount ?? 0,
+                "Due": r.due_amount ?? 0,
                 "Mode": r.mode,
                 "Remarks": r.note || '-',
                 "TransactionID": transId,
@@ -823,7 +843,15 @@ export const TodayCollection: React.FC<ReportProps> = ({ onViewReceipt }) => {
 // --------------------------------------------------------------------------
 // Daily Report (ENHANCED)
 // --------------------------------------------------------------------------
-export const DailyReport: React.FC<ReportProps> = ({ onViewReceipt, forcedStatus, forcedConcession, singleDayOnly }) => {
+export const DailyReport: React.FC<ReportProps> = ({
+    onViewReceipt,
+    forcedStatus,
+    forcedConcession,
+    singleDayOnly,
+    singleRowExcel,
+    reportTitle,
+    exportFilePrefix
+}) => {
     const [startDate, setStartDate] = useState<string>(new Date().toISOString().split('T')[0]);
     const [endDate, setEndDate] = useState<string>(new Date().toISOString().split('T')[0]);
     const [rawData, setRawData] = useState<any>(null); // Store API response
@@ -1053,14 +1081,22 @@ export const DailyReport: React.FC<ReportProps> = ({ onViewReceipt, forcedStatus
                 </button>
                 <div className="flex-grow"></div>
                 <button
-                    onClick={() => downloadExcelReport(filteredReceipts, 'Daily_Fee_Report')}
+                    onClick={() => downloadExcelReport(
+                        filteredReceipts,
+                        exportFilePrefix || 'Daily_Fee_Report',
+                        singleRowExcel ? { singleRowPerReceipt: true } : undefined
+                    )}
                     className="bg-white border border-slate-200 text-green-600 px-4 py-2 rounded-lg text-sm font-medium hover:bg-green-50 flex items-center gap-2 shadow-sm transition-colors"
                 >
                     <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
                     Export Excel
                 </button>
                 <button
-                    onClick={() => downloadPDFReport(filteredReceipts, 'Daily Fee Report', 'Daily_Fee_Report')}
+                    onClick={() => downloadPDFReport(
+                        filteredReceipts,
+                        reportTitle || 'Daily Fee Report',
+                        exportFilePrefix || 'Daily_Fee_Report'
+                    )}
                     className="bg-white border border-slate-200 text-red-600 px-4 py-2 rounded-lg text-sm font-medium hover:bg-red-50 flex items-center gap-2 shadow-sm transition-colors"
                 >
                     <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" /></svg>
@@ -3505,6 +3541,18 @@ export const ConsolidateReport: React.FC<ReportProps> = ({ onViewReceipt }) => {
     );
 };
 
+// --------------------------------------------------------------------------
+// Recon Report (Same filters as Daily Report, single-row Excel export)
+// --------------------------------------------------------------------------
+export const ReconReport: React.FC<ReportProps> = (props) => (
+    <DailyReport
+        {...props}
+        singleRowExcel={true}
+        reportTitle="Recon Fee Report"
+        exportFilePrefix="Recon_Fee_Report"
+    />
+);
+
 export default {
     TodayCollection,
     DailyReport,
@@ -3514,5 +3562,6 @@ export default {
     DueReport,
     LateFeeDueReport,
     SearchStudentReport,
-    ConsolidateReport
+    ConsolidateReport,
+    ReconReport
 };

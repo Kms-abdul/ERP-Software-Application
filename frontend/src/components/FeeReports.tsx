@@ -8,7 +8,8 @@ import {
     DueReport,
     LateFeeDueReport,
     SearchStudentReport,
-    ConsolidateReport
+    ConsolidateReport,
+    ReconReport
 } from './FeeReportComponents';
 import FeeReceipt from './FeeReceipt';
 import api from '../api';
@@ -128,7 +129,8 @@ const FeeReports: React.FC<FeeReportsProps> = ({ singleDailyMode }) => {
         { id: 'due', label: 'Due Report' },
         { id: 'late-due', label: 'Late Fee Due' },
         { id: 'search', label: 'Search Student' },
-        { id: 'consolidate', label: 'Consolidate Report' }
+        { id: 'consolidate', label: 'Consolidate Report' },
+        { id: 'recon', label: 'Recon Report' }
     ];
 
     return (
@@ -175,6 +177,7 @@ const FeeReports: React.FC<FeeReportsProps> = ({ singleDailyMode }) => {
                         {activeTab === 'late-due' && <LateFeeDueReport />}
                         {activeTab === 'search' && <SearchStudentReport onViewReceipt={handleViewReceipt} />}
                         {activeTab === 'consolidate' && <ConsolidateReport onViewReceipt={handleViewReceipt} />}
+                        {activeTab === 'recon' && <ReconReport onViewReceipt={handleViewReceipt} />}
                     </>
                 )}
             </div>
