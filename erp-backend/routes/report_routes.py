@@ -2,20 +2,32 @@ from flask import Blueprint, jsonify, request, current_app
 from extensions import db, to_local_time
 from models import FeePayment, Student, StudentFee, RemittanceMaster, Branch
 from helpers import token_required, require_academic_year, has_global_branch_access, user_can_access_branch
+from services.fee_calculation_service import (
+    ZERO,
+    aggregate_receipt_with_integrity,
+    compute_installment_read_view,
+    compute_student_summary_read_view,
+    quantize_money,
+    to_decimal,
+)
 from datetime import date, datetime, time
+from decimal import Decimal
 from sqlalchemy import func, or_, and_, extract
 from sqlalchemy.orm import selectinload
 
-def consolidate_receipts(payments):
+def consolidate_receipts(payments, *, active_payments_by_student=None, student_fees_by_student=None):
     """
     Consolidates multiple payment rows (line items) into single receipt entries.
-    Returns a list of receipt dicts suitable for frontend display.
+    Returns a list of receipt dicts suitable for frontend display, preserving
+    numeric legacy fields while adding canonical consolidated_* fields.
     """
     receipt_map = {}
+    receipt_rows = {}
     
     for p in payments:
         #Group by both branch and receipt_no to prevent cross-branching receipt merging
         key = f"{p.branch}_{p.receipt_no}"
+        receipt_rows.setdefault(key, []).append(p)
 
         if key not in receipt_map:
             p_created_local = to_local_time(p.created_at) if p.created_at else None
@@ -64,13 +76,20 @@ def consolidate_receipts(payments):
         if f_name and f_name not in item["fee_types"]:
             item["fee_types"].append(f_name)
         p_line_created_local = to_local_time(p.created_at) if p.created_at else None
+        p_gross = quantize_money(to_decimal(p.gross_amount) or ZERO)
+        p_conc = quantize_money(to_decimal(p.concession_amount) or ZERO)
+        calc_net = quantize_money(p_gross - p_conc)
+        p_net = quantize_money(to_decimal(p.net_payable) or ZERO) if p.net_payable is not None else calc_net
+        mismatch = p.net_payable is not None and abs(p_net - calc_net) > Decimal("0.01")
         item["line_items"].append({
+            "payment_id": getattr(p, "id", None),
             "fee_type": p.fee_type,
             "installment_name": p.installment_name,
             "fee_type_str": f_name,
             "gross_amount": float(p.gross_amount or 0),
             "concession": float(p.concession_amount or 0),
-            "net_payable": float(p.net_payable or 0),
+            "net_payable": float(p_net),
+            "legacy_snapshot_mismatch": mismatch,
             "amount_paid": float(p.amount_paid or 0),
             "due_amount": float(p.due_amount or 0),
             "date": p.payment_date.isoformat() if p.payment_date else "",
@@ -83,10 +102,32 @@ def consolidate_receipts(payments):
     # Sort by recent first (assuming input was sorted, but we iterate dict. Python 3.7+ preserves insertion order)
     # The input 'payments' should be sorted.
     
-    for r in receipt_map.values():
+    for key, r in receipt_map.items():
+        sid = r.get("student_id")
+        s_active = active_payments_by_student.get(sid) if active_payments_by_student is not None else None
+        s_fees = student_fees_by_student.get(sid) if student_fees_by_student is not None else None
+        integrity = aggregate_receipt_with_integrity(
+            receipt_rows[key],
+            all_student_active_payments=s_active,
+            student_fees=s_fees,
+        )
         final_receipts.append({
             **r,
-            "fee_type_str": ", ".join(r["fee_types"]) 
+            "fee_type_str": ", ".join(r["fee_types"]),
+            "consolidated_gross_amount": integrity["consolidated_gross_amount"],
+            "consolidated_concession": integrity["consolidated_concession"],
+            "consolidated_net_payable": integrity["consolidated_net_payable"],
+            "consolidated_due_amount": integrity["consolidated_due_amount"],
+            "has_obligation_snapshot_conflict": integrity["has_obligation_snapshot_conflict"],
+            "obligation_conflict_reasons": integrity["obligation_conflict_reasons"],
+            "previously_paid": integrity["previously_paid"],
+            "cumulative_paid": integrity["cumulative_paid"],
+            "is_prior_paid_estimated": integrity["is_prior_paid_estimated"],
+            "prior_paid_estimation_method": integrity["prior_paid_estimation_method"],
+            "has_ambiguous_installment_match": integrity["has_ambiguous_installment_match"],
+            "has_duplicate_installment_lines_in_receipt": integrity[
+                "has_duplicate_installment_lines_in_receipt"
+            ],
         })
     
     return final_receipts
@@ -138,7 +179,9 @@ def report_fee_today(current_user):
 
         payments = query.order_by(FeePayment.created_at.desc()).all()
         
-        total_amount = sum(float(p.amount_paid or 0) for p in payments)
+        total_amount = float(
+            quantize_money(sum((to_decimal(p.amount_paid) or ZERO for p in payments), ZERO))
+        )
         
         receipts_list = consolidate_receipts(payments)
         
@@ -422,9 +465,15 @@ def report_fee_consolidated(current_user):
                 "status": p.status or "A"
             })
 
-        total_paid = sum(float(p.amount_paid or 0) for p in payments)
-        total_concession = sum(float(p.concession_amount or 0) for p in payments)
-        total_due = sum(float(p.due_amount or 0) for p in payments)
+        total_paid = float(
+            quantize_money(sum((to_decimal(p.amount_paid) or ZERO for p in payments), ZERO))
+        )
+        total_concession = float(
+            quantize_money(sum((to_decimal(p.concession_amount) or ZERO for p in payments), ZERO))
+        )
+        total_due = float(
+            quantize_money(sum((to_decimal(p.due_amount) or ZERO for p in payments), ZERO))
+        )
 
         return jsonify({
             "start_date": target_start.isoformat(),
@@ -505,12 +554,15 @@ def report_fee_monthly(current_user):
             
         payments = query.all()
         
-        total = sum(float(p.amount_paid or 0) for p in payments)
-        class_totals = {}
+        total = float(
+            quantize_money(sum((to_decimal(p.amount_paid) or ZERO for p in payments), ZERO))
+        )
+        class_totals_dec = {}
         
         for p in payments:
             cls = p.class_name or "Unknown"
-            class_totals[cls] = class_totals.get(cls, 0) + float(p.amount_paid or 0)
+            class_totals_dec[cls] = class_totals_dec.get(cls, ZERO) + (to_decimal(p.amount_paid) or ZERO)
+        class_totals = {k: float(quantize_money(v)) for k, v in class_totals_dec.items()}
             
         receipts_list = consolidate_receipts(payments)
         
@@ -561,7 +613,9 @@ def report_fee_class_wise(current_user):
             p_query = p_query.filter(FeePayment.status == status_filter)
             
         payments = p_query.all()
-        collected = sum(float(p.amount_paid or 0) for p in payments)
+        collected = float(
+            quantize_money(sum((to_decimal(p.amount_paid) or ZERO for p in payments), ZERO))
+        )
         
         # 2. Total Demand (from StudentFee)
         # Find students of this class & branch
@@ -573,18 +627,27 @@ def report_fee_class_wise(current_user):
         
         if student_ids:
             # Query StudentFee for these students
-            sf_stats = db.session.query(
-                func.sum(StudentFee.total_fee),
-                func.sum(StudentFee.due_amount)
-            ).filter(
+            sf_rows = StudentFee.query.filter(
                 StudentFee.student_id.in_(student_ids),
                 StudentFee.academic_year == h_year,
                 StudentFee.is_active == True
-            ).first()
-            
-            total_fee = float(sf_stats[0] or 0)
-            total_due = float(sf_stats[1] or 0)
+            ).all()
+            inst_views = [
+                compute_installment_read_view(
+                    gross_fee=sf.total_fee,
+                    concession=sf.concession,
+                    paid_amount=sf.paid_amount,
+                    stored_due_amount=sf.due_amount,
+                    stored_status=sf.status,
+                )
+                for sf in sf_rows
+            ]
+            summary = compute_student_summary_read_view(inst_views)
+            total_fee = summary["gross_fee"]
+            total_due = summary["stored_due_amount"]
         else:
+            sf_rows = []
+            summary = compute_student_summary_read_view([])
             total_fee = 0
             total_due = 0
 
@@ -598,6 +661,15 @@ def report_fee_class_wise(current_user):
             "total_fee": total_fee,
             "collected": collected, # From Payments Table (Reality)
             "due": total_due,       # From StudentFee Table (Plan)
+            "gross_fee": summary["gross_fee"],
+            "concession": summary["concession"],
+            "net_payable": summary["net_payable"],
+            "stored_paid": summary["paid_amount"],
+            "stored_due_amount": summary["stored_due_amount"],
+            "calculated_due_amount": summary["calculated_due_amount"],
+            "balance_discrepancy": summary["balance_discrepancy"],
+            "has_balance_discrepancy": summary["has_balance_discrepancy"],
+            "has_any_anomaly": summary["has_any_anomaly"],
             "receipts": receipts_list
         }), 200
     except Exception as e:
@@ -644,15 +716,13 @@ def report_fee_installment_wise(current_user):
             p_query = p_query.filter(FeePayment.status == status_filter)
         
         payments = p_query.all()
-        collected = sum(float(p.amount_paid or 0) for p in payments)
+        collected = float(
+            quantize_money(sum((to_decimal(p.amount_paid) or ZERO for p in payments), ZERO))
+        )
         
         # 2. Demand for this installment
         # We search StudentFee where month == installment
-        sf_query = db.session.query(
-            func.sum(StudentFee.total_fee),
-            func.sum(StudentFee.due_amount),
-            func.count(StudentFee.id) # Total students assigned
-        ).join(Student).filter(
+        sf_query = StudentFee.query.join(Student).filter(
             StudentFee.month == installment,
             StudentFee.academic_year == h_year,
             StudentFee.is_active == True
@@ -661,21 +731,30 @@ def report_fee_installment_wise(current_user):
         if target_branch and target_branch != "All":
             sf_query = sf_query.filter(Student.branch == target_branch)
             
-        stats = sf_query.first()
-        total_demand = float(stats[0] or 0)
-        total_due = float(stats[1] or 0)
-        student_count = int(stats[2] or 0)
+        sf_rows = sf_query.all()
+        inst_views = [
+            compute_installment_read_view(
+                gross_fee=sf.total_fee,
+                concession=sf.concession,
+                paid_amount=sf.paid_amount,
+                stored_due_amount=sf.due_amount,
+                stored_status=sf.status,
+            )
+            for sf in sf_rows
+        ]
+        summary = compute_student_summary_read_view(inst_views)
+        total_demand = summary["gross_fee"]
+        total_due = summary["stored_due_amount"]
+        student_count = len(sf_rows)
         
         # Paid count? Students with status='Paid' for this fee
-        paid_count = db.session.query(func.count(StudentFee.id)).join(Student).filter(
-            StudentFee.month == installment,
-            StudentFee.academic_year == h_year,
-            StudentFee.status == 'Paid',
-            StudentFee.is_active == True
+        paid_count = sum(1 for sf in sf_rows if sf.status == 'Paid')
+        settled_students = sum(1 for v in inst_views if v.is_settled)
+        cash_paid_students = sum(1 for v in inst_views if v.is_paid_in_cash)
+        concession_settled_students = sum(
+            1 for v in inst_views if v.is_settled and not v.is_paid_in_cash
         )
-        if target_branch and target_branch != "All":
-            paid_count = paid_count.filter(Student.branch == target_branch)
-        paid_count = paid_count.scalar()
+        discrepancy_students = sum(1 for v in inst_views if v.has_balance_discrepancy)
 
         
         receipts_list = consolidate_receipts(payments)
@@ -688,6 +767,17 @@ def report_fee_installment_wise(current_user):
             "total_students": student_count,
             "paid_students": paid_count,
             "pending_students": student_count - paid_count,
+            "gross_fee": summary["gross_fee"],
+            "concession": summary["concession"],
+            "net_payable": summary["net_payable"],
+            "stored_due_amount": summary["stored_due_amount"],
+            "calculated_due_amount": summary["calculated_due_amount"],
+            "balance_discrepancy": summary["balance_discrepancy"],
+            "has_balance_discrepancy": summary["has_balance_discrepancy"],
+            "settled_students": settled_students,
+            "cash_paid_students": cash_paid_students,
+            "concession_settled_students": concession_settled_students,
+            "discrepancy_students": discrepancy_students,
             "receipts": receipts_list
         }), 200
 
@@ -733,8 +823,30 @@ def report_fee_due(current_user):
         
         results = query.all()
         
+        s_ids = [s.student_id for s, _, _ in results]
+        fees_by_student = {}
+        if s_ids:
+            sf_rows = StudentFee.query.filter(
+                StudentFee.student_id.in_(s_ids),
+                StudentFee.academic_year == h_year,
+                StudentFee.is_active == True,
+            ).all()
+            for sf in sf_rows:
+                fees_by_student.setdefault(sf.student_id, []).append(sf)
+
         output = []
         for s, due, fee in results:
+            inst_views = [
+                compute_installment_read_view(
+                    gross_fee=sf.total_fee,
+                    concession=sf.concession,
+                    paid_amount=sf.paid_amount,
+                    stored_due_amount=sf.due_amount,
+                    stored_status=sf.status,
+                )
+                for sf in fees_by_student.get(s.student_id, [])
+            ]
+            summary = compute_student_summary_read_view(inst_views)
             output.append({
                 "student_id": s.student_id,
                 "name": f"{s.first_name or ''} {s.StudentMiddleName or ''} {s.last_name or ''}".strip(),
@@ -744,7 +856,8 @@ def report_fee_due(current_user):
                 "father_name": s.Fatherfirstname,
                 "total_fee": float(fee or 0),
                 "due_amount": float(due or 0),
-                "father_mobile": s.FatherPhone
+                "father_mobile": s.FatherPhone,
+                **summary,
             })
             
         return jsonify(output), 200
@@ -795,6 +908,7 @@ def report_standard_fee_due(current_user):
             func.sum(StudentFee.due_amount).label("total_due"),
             func.sum(StudentFee.total_fee).label("total_fee"),
             func.sum(StudentFee.paid_amount).label("total_paid"),
+            func.sum(StudentFee.concession).label("total_concession"),
             func.count(StudentFee.id).label("no_of_due_installments"),
             func.group_concat(StudentFee.month.distinct()).label("installments"),
             func.group_concat(FeeType.feetype.distinct()).label("fee_types")
@@ -850,6 +964,12 @@ def report_standard_fee_due(current_user):
         
         output = []
         for r in results:
+            row_view = compute_installment_read_view(
+                gross_fee=r.total_fee,
+                concession=r.total_concession,
+                paid_amount=r.total_paid,
+                stored_due_amount=r.total_due,
+            )
             output.append({
                 "student_id": r.student_id,
                 "name": f"{r.first_name or ''} {r.StudentMiddleName or ''} {r.last_name or ''}".strip(),
@@ -862,6 +982,14 @@ def report_standard_fee_due(current_user):
                 "total_fee": float(r.total_fee or 0),
                 "due_amount": float(r.total_due or 0),
                 "paid_amount": float(r.total_paid or 0),
+                "gross_fee": float(row_view.calc_gross),
+                "concession": float(row_view.calc_concession),
+                "net_payable": float(row_view.net_payable),
+                "stored_due_amount": float(row_view.calc_stored_due),
+                "calculated_due_amount": float(row_view.calculated_due_amount),
+                "balance_discrepancy": float(row_view.balance_discrepancy),
+                "has_balance_discrepancy": row_view.has_balance_discrepancy,
+                "has_any_anomaly": row_view.has_any_anomaly,
                 "no_of_due_installments": r.no_of_due_installments,
                 "installments": r.installments,
                 "installment": r.installments,  # kept for backward-compat with old field name if frontend uses it
@@ -914,8 +1042,34 @@ def report_fee_late_due(current_user):
         
         results = query.all()
         
+        s_ids = [s.student_id for s, _, _ in results]
+        fees_by_student = {}
+        if s_ids:
+            sf_rows = StudentFee.query.filter(
+                StudentFee.student_id.in_(s_ids),
+                StudentFee.academic_year == h_year,
+                StudentFee.is_active == True,
+                or_(
+                    StudentFee.due_date == None,
+                    StudentFee.due_date < date.today()
+                ),
+            ).all()
+            for sf in sf_rows:
+                fees_by_student.setdefault(sf.student_id, []).append(sf)
+
         output = []
         for s, due, fee in results:
+            inst_views = [
+                compute_installment_read_view(
+                    gross_fee=sf.total_fee,
+                    concession=sf.concession,
+                    paid_amount=sf.paid_amount,
+                    stored_due_amount=sf.due_amount,
+                    stored_status=sf.status,
+                )
+                for sf in fees_by_student.get(s.student_id, [])
+            ]
+            summary = compute_student_summary_read_view(inst_views)
             output.append({
                 "student_id": s.student_id,
                 "name": f"{s.first_name or ''} {s.StudentMiddleName or ''} {s.last_name or ''}".strip(),
@@ -925,7 +1079,8 @@ def report_fee_late_due(current_user):
                 "father_name": s.Fatherfirstname,
                 "total_fee": float(fee or 0),
                 "due_amount": float(due or 0),
-                "father_mobile": s.FatherPhone
+                "father_mobile": s.FatherPhone,
+                **summary,
             })
             
         return jsonify(output), 200
@@ -1002,22 +1157,54 @@ def get_receipt_data(current_user, receipt_no):
         # One receipt = Multiple payment rows
         first = payments[0]
         student = first.student
-        
+
+        sf_query = StudentFee.query.options(selectinload(StudentFee.fee_type)).filter(
+            StudentFee.student_id == first.student_id,
+            StudentFee.is_active == True,
+        )
+        if first.academic_year:
+            sf_query = sf_query.filter(StudentFee.academic_year == first.academic_year)
+        student_fees = sf_query.all()
+
+        all_active_query = FeePayment.query.filter(
+            FeePayment.student_id == first.student_id,
+            FeePayment.status == 'A',
+        )
+        if first.academic_year:
+            all_active_query = all_active_query.filter(
+                or_(
+                    FeePayment.academic_year == first.academic_year,
+                    FeePayment.academic_year.is_(None),
+                )
+            )
+        all_active_payments = all_active_query.all()
+
+        integrity = aggregate_receipt_with_integrity(
+            payments,
+            all_student_active_payments=all_active_payments,
+            student_fees=student_fees,
+        )
+        meta_by_pid = {m["payment_id"]: m for m in integrity["items_meta"]}
+
         items = []
         total_paid = 0
         total_concession = 0
         total_gross = 0
         total_due = 0
         
-        for p in payments:
+        for idx, p in enumerate(payments):
+            item_meta = meta_by_pid.get(getattr(p, "id", None), integrity["items_meta"][idx])
             items.append({
+                "payment_id": getattr(p, "id", None),
                 "title": f"{p.fee_type or ''} {p.installment_name or ''}".strip(),
                 "installment": p.installment_name,
                 "fee_type": p.fee_type,
                 "amount_paid": str(p.amount_paid),
                 "concession_amount": str(p.concession_amount),
                 "gross_amount": str(p.gross_amount),
+                "net_payable": item_meta["net_payable"],
                 "due_amount": str(p.due_amount),
+                "legacy_snapshot_mismatch": item_meta["legacy_snapshot_mismatch"],
                 "student_id": p.student_id,
                 "branch": p.branch
             })
@@ -1051,7 +1238,21 @@ def get_receipt_data(current_user, receipt_no):
             "concession": total_concession,
             "payable": total_gross - total_concession, # Net Payable
             "paid": total_paid,
-            "due": total_due
+            "due": total_due,
+            "consolidated_gross_amount": integrity["consolidated_gross_amount"],
+            "consolidated_concession": integrity["consolidated_concession"],
+            "consolidated_net_payable": integrity["consolidated_net_payable"],
+            "consolidated_due_amount": integrity["consolidated_due_amount"],
+            "has_obligation_snapshot_conflict": integrity["has_obligation_snapshot_conflict"],
+            "obligation_conflict_reasons": integrity["obligation_conflict_reasons"],
+            "previously_paid": integrity["previously_paid"],
+            "cumulative_paid": integrity["cumulative_paid"],
+            "is_prior_paid_estimated": integrity["is_prior_paid_estimated"],
+            "prior_paid_estimation_method": integrity["prior_paid_estimation_method"],
+            "has_ambiguous_installment_match": integrity["has_ambiguous_installment_match"],
+            "has_duplicate_installment_lines_in_receipt": integrity[
+                "has_duplicate_installment_lines_in_receipt"
+            ],
         }), 200
         
     except Exception as e:
@@ -1144,6 +1345,7 @@ def report_concession(current_user):
             func.sum(StudentFee.concession).label('total_concession'),
             func.sum(StudentFee.total_fee).label('total_gross'),
             func.sum(StudentFee.paid_amount).label('total_paid'),
+            func.sum(StudentFee.due_amount).label('total_due'),
             func.max(StudentFee.updated_by).label('assigned_by'),
             func.max(FeeType.feetype).label('fee_type_name')
         ).join(Student, Student.student_id == StudentFee.student_id)\
@@ -1171,6 +1373,12 @@ def report_concession(current_user):
         for r in query:
             s = student_map.get(r.student_id)
             if s:
+                row_view = compute_installment_read_view(
+                    gross_fee=r.total_gross,
+                    concession=r.total_concession,
+                    paid_amount=r.total_paid,
+                    stored_due_amount=r.total_due,
+                )
                 results.append({
                     "student_id": s.student_id,
                     "student_name": f"{s.first_name or ''} {s.StudentMiddleName or ''} {s.last_name or ''}".strip(),
@@ -1181,6 +1389,11 @@ def report_concession(current_user):
                     "total_gross": float(r.total_gross or 0),
                     "total_concession": float(r.total_concession or 0),
                     "total_paid": float(r.total_paid or 0),
+                    "net_payable": float(row_view.net_payable),
+                    "stored_due_amount": float(row_view.calc_stored_due),
+                    "calculated_due_amount": float(row_view.calculated_due_amount),
+                    "has_balance_discrepancy": row_view.has_balance_discrepancy,
+                    "has_concession_overflow": row_view.has_concession_overflow,
                     "father_name": s.Fatherfirstname,
                     "phone": s.FatherPhone or s.phone,
                     "assigned_by": users.get(r.assigned_by, "Unknown") if r.assigned_by else "Unknown",
@@ -1223,13 +1436,21 @@ def get_concession_details(current_user, student_id):
          
         details = []
         for sf, fee_type_name, installment_name in fees:
+            view = compute_installment_read_view(
+                gross_fee=sf.total_fee,
+                concession=sf.concession,
+                paid_amount=sf.paid_amount,
+                stored_due_amount=sf.due_amount,
+                stored_status=sf.status,
+            )
             details.append({
                 "installment": installment_name or sf.month or fee_type_name or "Unknown",
                 "fee_type": fee_type_name or "Unknown",
                 "total_fee": float(sf.total_fee or 0),
                 "paid": float(sf.paid_amount or 0),
                 "concession": float(sf.concession or 0),
-                "status": sf.status
+                "status": sf.status,
+                **view.to_api_fields(),
             })
             
         return jsonify({"details": details}), 200

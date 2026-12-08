@@ -3,10 +3,18 @@ from extensions import db, get_now, get_today, to_local_time
 from models import Student, StudentFee, FeePayment, Branch, FeeInstallment, Concession, ClassFeeStructure, StudentAcademicRecord, FeeType, ParameterTable
 from helpers import token_required, require_academic_year, normalize_fee_title, assign_fee_to_student, require_editable_student, ensure_student_editable, has_global_branch_access, user_can_access_branch
 from services.sequence_service import SequenceService
+from services.fee_calculation_service import (
+    ZERO,
+    aggregate_receipt_with_integrity,
+    compute_installment_read_view,
+    compute_student_summary_read_view,
+    quantize_money,
+    to_decimal,
+)
 from datetime import datetime, date
 from decimal import Decimal
 from sqlalchemy import func, or_, and_
-import traceback
+from sqlalchemy.orm import selectinload
 
 bp = Blueprint('fee_transaction_routes', __name__)
 
@@ -125,25 +133,50 @@ def get_fee_students(current_user):
     
     q = q.group_by(Student.student_id, StudentAcademicRecord.id) # Group by record too for safety
     rows = q.all()
-    
-    output = [
-        {
-            "student_id": s.student_id, 
-            "name": f"{s.first_name or ''} {s.last_name or ''}".strip(),
-            "fatherName": s.Fatherfirstname,
-            "fatherPhone": s.FatherPhone or s.SmsNo or s.phone,
-            "admNo": s.admission_no,
-            "branch": s.branch,
-            "class": record.class_name,
-            "section": record.section,
-            "total_fee": float(total or 0),
-            "paid_amount": float(paid or 0),
-            "due_amount": float(due or 0),
-            "concession": float(concession or 0),
-            "status": "Paid" if float(due or 0) <= 0 else "Partial" if float(paid or 0) > 0 else "Pending",
-        }
-        for s, record, total, paid, due, concession in rows
-    ]
+
+    student_ids = [s.student_id for s, *_ in rows]
+    fees_by_student = {}
+    if student_ids:
+        sf_rows = StudentFee.query.filter(
+            StudentFee.student_id.in_(student_ids),
+            StudentFee.academic_year == h_year,
+            StudentFee.is_active == True,
+        ).all()
+        for sf in sf_rows:
+            fees_by_student.setdefault(sf.student_id, []).append(sf)
+
+    output = []
+    for s, record, total, paid, due, concession in rows:
+        sf_list = fees_by_student.get(s.student_id, [])
+        inst_views = [
+            compute_installment_read_view(
+                gross_fee=sf.total_fee,
+                concession=sf.concession,
+                paid_amount=sf.paid_amount,
+                stored_due_amount=sf.due_amount,
+                stored_status=sf.status,
+            )
+            for sf in sf_list
+        ]
+        summary = compute_student_summary_read_view(inst_views)
+        output.append(
+            {
+                "student_id": s.student_id,
+                "name": f"{s.first_name or ''} {s.last_name or ''}".strip(),
+                "fatherName": s.Fatherfirstname,
+                "fatherPhone": s.FatherPhone or s.SmsNo or s.phone,
+                "admNo": s.admission_no,
+                "branch": s.branch,
+                "class": record.class_name,
+                "section": record.section,
+                "total_fee": float(total or 0),
+                "paid_amount": float(paid or 0),
+                "due_amount": float(due or 0),
+                "concession": float(concession or 0),
+                "status": "Paid" if float(due or 0) <= 0 else "Partial" if float(paid or 0) > 0 else "Pending",
+                **summary,
+            }
+        )
     
     return jsonify(output), 200
 
@@ -221,7 +254,15 @@ def get_student_fees_detail(current_user, student_id):
                 due_amt = payable - paid_amt - concession
             
             is_paid = sf.status == "Paid" or (payable > 0 and paid_amt >= payable)
-            
+            read_view = compute_installment_read_view(
+                gross_fee=sf.total_fee,
+                concession=sf.concession,
+                paid_amount=sf.paid_amount,
+                stored_due_amount=sf.due_amount,
+                stored_status=sf.status,
+                legacy_paid=is_paid,
+            )
+
             installments.append({
                 "sr": sr,
                 "title": title,
@@ -234,7 +275,8 @@ def get_student_fees_detail(current_user, student_id):
                 "student_fee_id": sf.id,
                 "month": sf.month,
                 "status": sf.status,
-                "due_date": sf.due_date.isoformat() if sf.due_date else None
+                "due_date": sf.due_date.isoformat() if sf.due_date else None,
+                **read_view.to_api_fields(),
             })
             sr += 1
         
@@ -454,25 +496,34 @@ def get_student_payment_history(current_user, student_id):
             
         payments = query.order_by(FeePayment.payment_date.desc(), FeePayment.id.desc()).all()
         
-        output = [{
-            "payment_id": p.id,
-            "receipt_no": p.receipt_no,
-            "academic_year": p.academic_year,
-            "payment_date": p.payment_date.isoformat() if p.payment_date else None,
-            "created_at": to_local_time(p.created_at).isoformat() if p.created_at else None,
-            "created_date": to_local_time(p.created_at).strftime("%Y-%m-%d") if p.created_at else "",
-            "created_time": to_local_time(p.created_at).strftime("%I:%M %p") if p.created_at else "",
-            "amount_paid": str(p.amount_paid),
-            "concession_amount": str(p.concession_amount),
-            "gross_amount": str(p.gross_amount),
-            "due_amount": str(p.due_amount),
-            "fee_type": p.fee_type,
-            "installment": p.installment_name,
-            "mode": p.payment_mode,
-            "collected_by": p.collected_by_name,
-            "status": p.status,
-            "cancel_reason": p.cancel_reason
-        } for p in payments]
+        output = []
+        for p in payments:
+            p_gross = quantize_money(to_decimal(p.gross_amount) or ZERO)
+            p_conc = quantize_money(to_decimal(p.concession_amount) or ZERO)
+            calc_net = quantize_money(p_gross - p_conc)
+            p_net = quantize_money(to_decimal(p.net_payable) or ZERO) if p.net_payable is not None else calc_net
+            mismatch = p.net_payable is not None and abs(p_net - calc_net) > Decimal("0.01")
+            output.append({
+                "payment_id": p.id,
+                "receipt_no": p.receipt_no,
+                "academic_year": p.academic_year,
+                "payment_date": p.payment_date.isoformat() if p.payment_date else None,
+                "created_at": to_local_time(p.created_at).isoformat() if p.created_at else None,
+                "created_date": to_local_time(p.created_at).strftime("%Y-%m-%d") if p.created_at else "",
+                "created_time": to_local_time(p.created_at).strftime("%I:%M %p") if p.created_at else "",
+                "amount_paid": str(p.amount_paid),
+                "concession_amount": str(p.concession_amount),
+                "gross_amount": str(p.gross_amount),
+                "net_payable": f"{p_net:.2f}",
+                "legacy_snapshot_mismatch": mismatch,
+                "due_amount": str(p.due_amount),
+                "fee_type": p.fee_type,
+                "installment": p.installment_name,
+                "mode": p.payment_mode,
+                "collected_by": p.collected_by_name,
+                "status": p.status,
+                "cancel_reason": p.cancel_reason
+            })
             
         return jsonify(output), 200
     except Exception as e:
@@ -1138,8 +1189,10 @@ def get_student_receipts(current_user, student_id):
 
         # Group by receipt_no
         grouped = {}
+        grouped_rows = {}
         for p in payments:
             rno = p.receipt_no
+            grouped_rows.setdefault(rno, []).append(p)
             if rno not in grouped:
                 grouped[rno] = {
                     "receipt_no": rno,
@@ -1193,10 +1246,37 @@ def get_student_receipts(current_user, student_id):
                 label = p.installment_name
             g["_fee_types"].add(label)
 
+        sf_query = StudentFee.query.options(selectinload(StudentFee.fee_type)).filter(
+            StudentFee.student_id == student_id,
+            StudentFee.is_active == True,
+        )
+        if h_year:
+            sf_query = sf_query.filter(StudentFee.academic_year == h_year)
+        student_fees = sf_query.all()
+
         receipts = []
         for rno, g in grouped.items():
             g["fee_type_str"] = ", ".join(sorted(g["_fee_types"]))
             del g["_fee_types"]
+            integrity = aggregate_receipt_with_integrity(
+                grouped_rows[rno],
+                all_student_active_payments=payments,
+                student_fees=student_fees,
+            )
+            g["consolidated_gross_amount"] = integrity["consolidated_gross_amount"]
+            g["consolidated_concession"] = integrity["consolidated_concession"]
+            g["consolidated_net_payable"] = integrity["consolidated_net_payable"]
+            g["consolidated_due_amount"] = integrity["consolidated_due_amount"]
+            g["has_obligation_snapshot_conflict"] = integrity["has_obligation_snapshot_conflict"]
+            g["obligation_conflict_reasons"] = integrity["obligation_conflict_reasons"]
+            g["previously_paid"] = integrity["previously_paid"]
+            g["cumulative_paid"] = integrity["cumulative_paid"]
+            g["is_prior_paid_estimated"] = integrity["is_prior_paid_estimated"]
+            g["prior_paid_estimation_method"] = integrity["prior_paid_estimation_method"]
+            g["has_ambiguous_installment_match"] = integrity["has_ambiguous_installment_match"]
+            g["has_duplicate_installment_lines_in_receipt"] = integrity[
+                "has_duplicate_installment_lines_in_receipt"
+            ]
             receipts.append(g)
 
         receipts.sort(key=lambda x: x.get("date") or "", reverse=True)
