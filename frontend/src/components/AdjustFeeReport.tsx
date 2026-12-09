@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { DailyReport } from './FeeReportComponents';
 import FeeReceipt from './FeeReceipt';
 import api from '../api';
+import { buildReceiptDataFromApi, getReceiptLineOpeningAmount } from '../utils/feeCalculations';
 
 const groupInstallments = (items: any[]) => {
     const installmentFees = items.filter(i => i.installment && i.installment !== "One-Time" && i.installment !== "None");
@@ -107,38 +108,21 @@ const AdjustFeeReport: React.FC = () => {
                 const match = installments.find((i: any) => i.title === p.installment || i.title === `${p.installment} Fee`);
                 return {
                     ...p,
+                    gross_amount: getReceiptLineOpeningAmount(p, res.data),
                     sr: match ? match.sr : 0
                 };
             });
 
             const groupedItems = groupInstallments(enrichedPayments);
 
-            const totalPaid = payments.reduce((sum: number, p: any) => sum + parseFloat(p.amount_paid), 0);
-            const totalConcession = payments.reduce((sum: number, p: any) => sum + parseFloat(p.concession_amount), 0);
-            const totalGross = payments.reduce((sum: number, p: any) => sum + parseFloat(p.gross_amount || 0), 0) || (totalPaid + totalConcession);
-            const totalDue = payments.reduce((sum: number, p: any) => sum + parseFloat(p.due_amount || 0), 0);
-
-            const formattedData = {
-                studentName: res.data.studentName || payments[0]?.name,
-                fatherName: res.data.fatherName || payments[0]?.fatherName,
-                fatherPhone: res.data.fatherPhone || payments[0]?.fatherPhone,
-                admissionNo: res.data.admissionNo || payments[0]?.admNo,
-                branch: res.data.branch || payments[0]?.branch,
-                className: res.data.className || payments[0]?.class,
-                receiptNo: receiptNo,
-                paymentDate: res.data.paymentDate || payments[0]?.payment_date,
-                paymentMode: res.data.paymentMode || payments[0]?.mode,
-                paymentNote: res.data.paymentNote || "",
-                items: groupedItems.map((g, i) => ({
+            const formattedData = buildReceiptDataFromApi(
+                res.data,
+                groupedItems.map((g) => ({
                     title: g.title,
                     payable: g.payable
                 })),
-                amount: totalGross,
-                concession: totalConcession,
-                payable: totalGross - totalConcession,
-                paid: totalPaid,
-                due: totalDue
-            };
+                receiptNo
+            );
 
             setReceiptData(formattedData);
         } catch (err: any) {

@@ -1,6 +1,7 @@
 from extensions import db
 from models import BranchYearSequence, Branch, OrgMaster
 from datetime import datetime
+from sqlalchemy.exc import IntegrityError
 
 class SequenceService:
     
@@ -100,8 +101,17 @@ class SequenceService:
                 created_by=user_id,
                 updated_by=user_id
             )
-            db.session.add(seq)
-            db.session.flush()
+            try:
+                with db.session.begin_nested():
+                    db.session.add(seq)
+                    db.session.flush()
+            except IntegrityError:
+                seq = BranchYearSequence.query.filter_by(
+                    branch_id=branch_id,
+                    academic_year_id=academic_year_id,
+                ).first()
+                if not seq:
+                    raise
             
         return seq
 

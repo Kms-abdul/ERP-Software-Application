@@ -19,6 +19,7 @@ import StudentAttendance from './StudentAttendance';
 import StudentAdministration from './StudentAdministration';
 import ConcessionMaster from './ConcessionMaster';
 import StudentConcession from './StudentConcession';
+import ApproveConcession from './ApproveConcession';
 import UpdateStudentFeeStructure from './UpdateStudentFeeStructure';
 import UpdateRebateDate from './UpdateRebateDate';
 import FeeReports from './FeeReports';
@@ -42,7 +43,7 @@ import { useNavigationHistory } from '../hooks/useNavigationHistory';
 
 const financialPages = [
   'fee', 'fee-type', 'class-fee-structure', 'assign-special-fee',
-  'fee-installments', 'take-fee', 'concession-master', 'student-concession',
+  'fee-installments', 'take-fee', 'concession-master', 'student-concession', 'approve-concession',
   'update-student-fee-structure', 'update-rebate-date', 'fee-reports',
   'deleted-receipts', 'fee-concession-report', 'adjust-fee-report', 'fee-due-reports',
   'petty-cash', 'petty-cash-report', 'fund-allocation', 'month-wise-ledger', 'user-daily-report',
@@ -107,6 +108,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
                   {currentPage === 'take-fee' && <TakeFee navigateTo={navigateTo} />}
                   {currentPage === 'concession-master' && <ConcessionMaster />}
                   {currentPage === 'student-concession' && <StudentConcession />}
+                  {currentPage === 'approve-concession' && <ApproveConcession />}
                   {currentPage === 'update-student-fee-structure' && <UpdateStudentFeeStructure />}
                   {currentPage === 'update-rebate-date' && <UpdateRebateDate />}
                   {currentPage === 'fee-reports' && <FeeReports />}

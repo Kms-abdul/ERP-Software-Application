@@ -11,6 +11,7 @@ interface FinancialLayoutProps {
 const FinancialLayout: React.FC<FinancialLayoutProps> = ({ children, currentPage, navigateTo }) => {
   const user = JSON.parse(localStorage.getItem('user') || '{}');
   const isAdmin = (user.role === 'Admin' || user.role === 'Director');
+  const isTeacher = user.role === 'Teacher';
 
   const [activeTab, setActiveTab] = useState<string>('Dashboard');
   const menuItems = [
@@ -68,8 +69,9 @@ const FinancialLayout: React.FC<FinancialLayoutProps> = ({ children, currentPage
       id: 'concessions',
       icon: <UserIcon className="w-5 h-5" />,
       subItems: [
-        { name: 'Concession Template', page: 'concession-master' as Page, icon: <DocumentIcon className="w-4 h-4" /> },
+        ...(isAdmin ? [{ name: 'Concession Template', page: 'concession-master' as Page, icon: <DocumentIcon className="w-4 h-4" /> }] : []),
         { name: 'Set Student Concession', page: 'student-concession' as Page, icon: <UserIcon className="w-4 h-4" /> },
+        ...(isAdmin ? [{ name: 'Approve Concession', page: 'approve-concession' as Page, icon: <DiscountIcon className="w-4 h-4" /> }] : []),
       ]
     }
   ];
@@ -109,7 +111,10 @@ const FinancialLayout: React.FC<FinancialLayoutProps> = ({ children, currentPage
           {/* Main Navigation Tabs */}
           <div className="px-6 flex space-x-8 border-t border-slate-100 bg-white overflow-visible">
             {menuItems.map((item, idx) => {
-              if (!isAdmin && (item.id === 'feeMasters' || item.id === 'concessions' || item.id === 'reports')) {
+              if (!isAdmin && (item.id === 'feeMasters' || item.id === 'reports')) {
+                return null;
+              }
+              if (isTeacher && item.id === 'concessions') {
                 return null;
               }
 

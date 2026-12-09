@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, request, current_app
 from extensions import db, to_local_time
-from models import FeePayment, Student, StudentFee, RemittanceMaster, Branch
+from models import FeePayment, FeePaymentReversal, Student, StudentFee, RemittanceMaster, Branch
 from helpers import token_required, require_academic_year, has_global_branch_access, user_can_access_branch
 from services.fee_calculation_service import (
     ZERO,
@@ -12,8 +12,15 @@ from services.fee_calculation_service import (
 )
 from datetime import date, datetime, time
 from decimal import Decimal
-from sqlalchemy import func, or_, and_, extract
+from sqlalchemy import func, or_, and_, extract, inspect
 from sqlalchemy.orm import selectinload
+
+
+def _has_fee_payment_reversals_table() -> bool:
+    try:
+        return inspect(db.engine).has_table("fee_payment_reversals")
+    except Exception:
+        return False
 
 def consolidate_receipts(payments, *, active_payments_by_student=None, student_fees_by_student=None):
     """
@@ -54,6 +61,8 @@ def consolidate_receipts(payments, *, active_payments_by_student=None, student_f
                 "mode": p.payment_mode,
                 "note": p.note,
                 "transaction_id": p.TransactionDetails,
+                "external_transaction_reference": p.TransactionDetails,
+                "receipt_transaction_id": getattr(p, "receipt_transaction_id", None),
                 "cheque_no": p.cheque_no,
                 "bank_name": p.bank_name,
                 "cheque_date": p.cheque_date.isoformat() if p.cheque_date else None,
@@ -114,6 +123,8 @@ def consolidate_receipts(payments, *, active_payments_by_student=None, student_f
         final_receipts.append({
             **r,
             "fee_type_str": ", ".join(r["fee_types"]),
+            "receipt_transaction_id": integrity.get("receipt_transaction_id") or r.get("receipt_transaction_id"),
+            "external_transaction_reference": integrity.get("external_transaction_reference") or r.get("transaction_id"),
             "consolidated_gross_amount": integrity["consolidated_gross_amount"],
             "consolidated_concession": integrity["consolidated_concession"],
             "consolidated_net_payable": integrity["consolidated_net_payable"],
@@ -1230,6 +1241,9 @@ def get_receipt_data(current_user, receipt_no):
             "paymentNote": first.note,
             "transactionId": first.TransactionDetails or "",
             "transaction_id": first.TransactionDetails or "",
+            "external_transaction_reference": first.TransactionDetails or "",
+            "external_transaction_description": first.transaction_ref or "",
+            "receipt_transaction_id": integrity.get("receipt_transaction_id"),
             "chequeNo": first.cheque_no or "",
             "bankName": first.bank_name or "",
             "chequeDate": first.cheque_date.isoformat() if first.cheque_date else None,
@@ -1492,9 +1506,37 @@ def get_reconciliation_month_wise(current_user):
         ]
 
         start_date = datetime(fy_start_year, 4, 1).date()
+        has_reversals = _has_fee_payment_reversals_table()
+        reversal_exists = (
+            db.session.query(FeePaymentReversal.id)
+            .filter(FeePaymentReversal.original_payment_id == FeePayment.id)
+            .exists()
+            if has_reversals
+            else None
+        )
+        active_or_reversed_status = (
+            or_(FeePayment.status == 'A', reversal_exists)
+            if reversal_exists is not None
+            else (FeePayment.status == 'A')
+        )
+
+        reversals_by_id = {}
+        all_cash_reversals = []
+        if has_reversals:
+            rev_q = (
+                FeePaymentReversal.query
+                .join(FeePayment, FeePaymentReversal.original_payment_id == FeePayment.id)
+                .options(selectinload(FeePaymentReversal.original_payment))
+                .filter(FeePayment.payment_mode.in_(['Cash', 'CASH', 'cash']))
+            )
+            if branch_name:
+                rev_q = rev_q.filter(FeePayment.branch == branch_name)
+            all_cash_reversals = rev_q.all()
+            for rv in all_cash_reversals:
+                reversals_by_id[rv.original_payment_id] = rv
 
         prev_fee_query = FeePayment.query.filter(
-            FeePayment.status == 'A',
+            active_or_reversed_status,
             FeePayment.payment_mode.in_(['Cash', 'CASH', 'cash']),
             FeePayment.payment_date < start_date
         )
@@ -1511,7 +1553,13 @@ def get_reconciliation_month_wise(current_user):
         if branch_id:
             prev_rem_query = prev_rem_query.filter(RemittanceMaster.branch_id == branch_id)
         prev_rems = prev_rem_query.all()
-        opening_credit = sum(float(r.deposit_amount or 0) for r in prev_rems if r.deposit_amount)
+        opening_remitted = sum(float(r.deposit_amount or 0) for r in prev_rems if r.deposit_amount)
+        opening_cancelled = sum(
+            float(rv.reversed_amount_paid or 0)
+            for rv in all_cash_reversals
+            if rv.reversed_at and to_local_time(rv.reversed_at).date() < start_date
+        )
+        opening_credit = opening_remitted + opening_cancelled
 
         opening_balance = opening_debit - opening_credit
         running_balance = opening_balance
@@ -1521,13 +1569,15 @@ def get_reconciliation_month_wise(current_user):
             "particulars": "Opening Balance",
             "debit": 0.0,
             "credit": 0.0,
+            "remitted_credit": 0.0,
+            "cancelled_credit": 0.0,
             "cash_in_hand": round(running_balance, 2),
             "is_opening": True
         })
 
         for label, yr, mn in months:
             fee_q = FeePayment.query.filter(
-                FeePayment.status == 'A',
+                active_or_reversed_status,
                 FeePayment.payment_mode.in_(['Cash', 'CASH', 'cash']),
                 extract('month', FeePayment.payment_date) == mn,
                 extract('year', FeePayment.payment_date) == yr
@@ -1546,7 +1596,15 @@ def get_reconciliation_month_wise(current_user):
             if branch_id:
                 rem_q = rem_q.filter(RemittanceMaster.branch_id == branch_id)
             month_rems = rem_q.all()
-            credit = sum(float(r.deposit_amount or 0) for r in month_rems if r.deposit_amount)
+            remitted_credit = sum(float(r.deposit_amount or 0) for r in month_rems if r.deposit_amount)
+            cancelled_credit = sum(
+                float(rv.reversed_amount_paid or 0)
+                for rv in all_cash_reversals
+                if rv.reversed_at
+                and to_local_time(rv.reversed_at).year == yr
+                and to_local_time(rv.reversed_at).month == mn
+            )
+            credit = remitted_credit + cancelled_credit
 
             running_balance = running_balance + debit - credit
 
@@ -1555,6 +1613,8 @@ def get_reconciliation_month_wise(current_user):
                 "particulars": month_label,
                 "debit": round(debit, 2),
                 "credit": round(credit, 2),
+                "remitted_credit": round(remitted_credit, 2),
+                "cancelled_credit": round(cancelled_credit, 2),
                 "cash_in_hand": round(running_balance, 2),
                 "is_opening": False
             })
@@ -1587,8 +1647,37 @@ def get_reconciliation_details(current_user):
         start_date = datetime(fy_start_year, 4, 1).date()
         end_date = datetime(fy_start_year + 1, 3, 31).date()
 
+        has_reversals = _has_fee_payment_reversals_table()
+        reversal_exists = (
+            db.session.query(FeePaymentReversal.id)
+            .filter(FeePaymentReversal.original_payment_id == FeePayment.id)
+            .exists()
+            if has_reversals
+            else None
+        )
+        active_or_reversed_status = (
+            or_(FeePayment.status == 'A', reversal_exists)
+            if reversal_exists is not None
+            else (FeePayment.status == 'A')
+        )
+
+        reversals_by_payment_id = {}
+        all_cash_reversals = []
+        if has_reversals:
+            rev_q = (
+                FeePaymentReversal.query
+                .join(FeePayment, FeePaymentReversal.original_payment_id == FeePayment.id)
+                .options(selectinload(FeePaymentReversal.original_payment).selectinload(FeePayment.student))
+                .filter(FeePayment.payment_mode.in_(['Cash', 'CASH', 'cash']))
+            )
+            if branch_name:
+                rev_q = rev_q.filter(FeePayment.branch == branch_name)
+            all_cash_reversals = rev_q.all()
+            for rv in all_cash_reversals:
+                reversals_by_payment_id[rv.original_payment_id] = rv
+
         prev_fee_q = FeePayment.query.filter(
-            FeePayment.status == 'A',
+            active_or_reversed_status,
             FeePayment.payment_mode.in_(['Cash', 'CASH', 'cash']),
             FeePayment.payment_date < start_date
         )
@@ -1603,12 +1692,18 @@ def get_reconciliation_details(current_user):
         )
         if branch_id:
             prev_rem_q = prev_rem_q.filter(RemittanceMaster.branch_id == branch_id)
-        opening_credit = sum(float(r.deposit_amount or 0) for r in prev_rem_q.all() if r.deposit_amount)
+        opening_remitted = sum(float(r.deposit_amount or 0) for r in prev_rem_q.all() if r.deposit_amount)
+        opening_cancelled = sum(
+            float(rv.reversed_amount_paid or 0)
+            for rv in all_cash_reversals
+            if rv.reversed_at and to_local_time(rv.reversed_at).date() < start_date
+        )
+        opening_credit = opening_remitted + opening_cancelled
 
         opening_balance = opening_debit - opening_credit
 
         fee_q = FeePayment.query.options(selectinload(FeePayment.student)).filter(
-            FeePayment.status == 'A',
+            active_or_reversed_status,
             FeePayment.payment_mode.in_(['Cash', 'CASH', 'cash']),
             FeePayment.payment_date >= start_date,
             FeePayment.payment_date <= end_date
@@ -1627,25 +1722,67 @@ def get_reconciliation_details(current_user):
             rem_q = rem_q.filter(RemittanceMaster.branch_id == branch_id)
         all_rems = rem_q.all()
 
+        def _sort_dt(dt_val, fallback_d):
+            if dt_val:
+                local_dt = to_local_time(dt_val)
+                return local_dt.replace(tzinfo=None) if local_dt else datetime.combine(fallback_d, datetime.min.time())
+            return datetime.combine(fallback_d, datetime.min.time())
+
         combined = []
         for p in all_fees:
             s_name = "Unknown"
             if p.student:
                 s_name = f"{p.student.first_name or ''} {p.student.last_name or ''}".strip()
             fee_desc = f"{p.fee_type or 'Fee'} {p.installment_name or ''}".strip()
+            rev_for_p = reversals_by_payment_id.get(p.id)
+            cancel_suffix = ""
+            if rev_for_p and rev_for_p.reversed_at:
+                cancel_suffix = f" [Cancelled on {to_local_time(rev_for_p.reversed_at).strftime('%d %b %Y')}]"
             combined.append({
                 "date_obj": p.payment_date,
-                "created_at": p.created_at if p.created_at else datetime.combine(p.payment_date, datetime.min.time()),
+                "created_at": _sort_dt(p.created_at, p.payment_date),
                 "date": p.payment_date.strftime("%Y-%m-%d") if p.payment_date else "",
                 "date_formatted": p.payment_date.strftime("%d %b %Y") if p.payment_date else "",
                 "voucher_no": p.receipt_no or f"RCP-{p.id}",
                 "voucher_type": "Fee Receipt",
                 "ledger_type": "Student Fee",
                 "ledger_head": fee_desc or "Fee Collection",
-                "narration": f"Cash fee received from {s_name} (Cls: {p.class_name or ''})",
+                "narration": f"Cash fee received from {s_name} (Cls: {p.class_name or ''}){cancel_suffix}",
                 "debit": float(p.amount_paid or 0),
                 "credit": 0.0,
-                "is_opening": False
+                "is_opening": False,
+                "is_cancelled_entry": False,
+            })
+
+        for rv in all_cash_reversals:
+            if not rv.reversed_at:
+                continue
+            rev_dt_local = to_local_time(rv.reversed_at)
+            rev_date = rev_dt_local.date()
+            if rev_date < start_date or rev_date > end_date:
+                continue
+            orig_p = rv.original_payment
+            if not orig_p:
+                continue
+            s_name = "Unknown"
+            if orig_p.student:
+                s_name = f"{orig_p.student.first_name or ''} {orig_p.student.last_name or ''}".strip()
+            orig_date_str = orig_p.payment_date.strftime("%d %b %Y") if orig_p.payment_date else ""
+            fee_desc = f"{orig_p.fee_type or 'Fee'} {orig_p.installment_name or ''}".strip()
+            combined.append({
+                "date_obj": rev_date,
+                "created_at": rev_dt_local.replace(tzinfo=None),
+                "date": rev_date.strftime("%Y-%m-%d"),
+                "date_formatted": rev_date.strftime("%d %b %Y"),
+                "voucher_no": orig_p.receipt_no or rv.receipt_no or f"RCP-{orig_p.id}",
+                "voucher_type": "Receipt Cancelled",
+                "ledger_type": "Fee Reversal",
+                "ledger_head": f"{fee_desc or 'Fee Collection'} (Cancelled)",
+                "narration": f"Cancelled cash receipt of {s_name} (Paid: {orig_date_str}) — Reason: {rv.reason}",
+                "debit": 0.0,
+                "credit": float(rv.reversed_amount_paid or 0),
+                "is_opening": False,
+                "is_cancelled_entry": True,
             })
 
         for r in all_rems:
@@ -1660,9 +1797,17 @@ def get_reconciliation_details(current_user):
                 ref = f"Ref: {r.reference_no}" if getattr(r, 'reference_no', None) else ""
                 n_text = f"Corporate Office Deposit ({r.status}) {('- ' + ref) if ref else ''} {('- ' + r.remarks) if r.remarks else ''}".strip()
 
+            cancelled_linked = [
+                rc.fee_payment.receipt_no
+                for rc in (getattr(r, "receipts", None) or [])
+                if rc.fee_payment and rc.fee_payment.status == 'I' and rc.fee_payment.receipt_no
+            ]
+            if cancelled_linked:
+                n_text = f"{n_text} [Linked receipt(s) cancelled: {', '.join(sorted(set(cancelled_linked)))}]"
+
             combined.append({
                 "date_obj": r.business_date,
-                "created_at": r.created_at if r.created_at else datetime.combine(r.business_date, datetime.min.time()),
+                "created_at": _sort_dt(r.created_at, r.business_date),
                 "date": r.business_date.strftime("%Y-%m-%d") if r.business_date else "",
                 "date_formatted": r.business_date.strftime("%d %b %Y") if r.business_date else "",
                 "voucher_no": r.remittance_no or f"REM-{r.id}",
@@ -1672,7 +1817,8 @@ def get_reconciliation_details(current_user):
                 "narration": n_text,
                 "debit": 0.0,
                 "credit": float(r.deposit_amount or 0),
-                "is_opening": False
+                "is_opening": False,
+                "is_cancelled_entry": False,
             })
 
         combined.sort(key=lambda x: (x["date_obj"], x["created_at"]))
@@ -1736,5 +1882,38 @@ def get_reconciliation_details(current_user):
     except Exception as e:
         import logging
         logging.error(f"Error in reconciliation details: {str(e)}")
+        return jsonify({"error": str(e)}), 500
+
+
+@bp.route("/api/reports/fees/reconciliation-audit", methods=["GET"])
+@token_required
+def get_fee_reconciliation_audit(current_user):
+    """Gate 2D read-only dry-run audit endpoint for fee ledger discrepancies."""
+    from services.fee_reconciliation_service import run_dry_run_reconciliation
+    from services.fee_transaction_service import FeeTransactionError
+
+    academic_year = request.args.get("academic_year") or request.headers.get("X-Academic-Year")
+    branch_hint = request.args.get("branch") or request.headers.get("X-Branch")
+    student_id_raw = request.args.get("student_id")
+    student_id = None
+    if student_id_raw:
+        try:
+            student_id = int(student_id_raw)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid student_id"}), 400
+    only_disc = request.args.get("only_discrepancies", "true").lower() != "false"
+
+    try:
+        report = run_dry_run_reconciliation(
+            current_user=current_user,
+            academic_year=academic_year,
+            branch_hint=branch_hint,
+            student_id=student_id,
+            only_discrepancies=only_disc,
+        )
+        return jsonify(report), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
+    except Exception as e:
         return jsonify({"error": str(e)}), 500
 

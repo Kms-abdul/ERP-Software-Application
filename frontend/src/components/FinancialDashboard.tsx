@@ -201,18 +201,18 @@ const FinancialDashboard: React.FC = () => {
       const classMap: Record<string, { total: number; paid: number }> = {};
 
       students.forEach((s: any) => {
-        totalFee += s.total_fee || 0;
-        totalCollected += s.paid_amount || 0;
-        outstanding += s.due_amount || 0;
-        concessions += s.concession || 0;
+        totalFee += s.gross_fee ?? s.total_fee ?? 0;
+        totalCollected += s.paid_amount ?? 0;
+        outstanding += s.calculated_due_amount ?? s.due_amount ?? 0;
+        concessions += s.concession ?? 0;
 
         const br = s.branch || 'Unknown';
-        branchMap[br] = (branchMap[br] || 0) + (s.paid_amount || 0);
+        branchMap[br] = (branchMap[br] || 0) + (s.paid_amount ?? 0);
 
         const cls = s.class || 'Unknown';
         if (!classMap[cls]) classMap[cls] = { total: 0, paid: 0 };
-        classMap[cls].total += s.total_fee || 0;
-        classMap[cls].paid += s.paid_amount || 0;
+        classMap[cls].total += s.gross_fee ?? s.total_fee ?? 0;
+        classMap[cls].paid += s.paid_amount ?? 0;
       });
 
       setStats({

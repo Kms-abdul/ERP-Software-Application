@@ -294,18 +294,26 @@ def normalize_fee_title(title):
 class StudentRecordLockedError(Exception):
     pass
 
-def ensure_student_editable(student_id, academic_year):
+def ensure_student_editable(student_id, academic_year, lock_for_update=False):
     from models import StudentAcademicRecord
-    record = StudentAcademicRecord.query.filter_by(
+    query = StudentAcademicRecord.query.filter_by(
         student_id=student_id,
         academic_year=academic_year
-    ).first()
+    )
+    if lock_for_update:
+        query = query.with_for_update()
+    record = query.first()
 
     if not record:
         raise ValueError("Student academic record not found")
 
     if record.is_locked:
         raise StudentRecordLockedError("Student record is locked")
+    return record
+
+
+def ensure_student_editable_locked(student_id, academic_year):
+    return ensure_student_editable(student_id, academic_year, lock_for_update=True)
 
 def require_editable_student(func):
     @wraps(func)

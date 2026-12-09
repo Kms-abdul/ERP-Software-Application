@@ -22,6 +22,7 @@ export type Page =
   | "student-administration"
   | "concession-master"
   | "student-concession"
+  | "approve-concession"
   | "update-student-fee-structure"
   | "update-rebate-date"
   | "create-student"

@@ -3,6 +3,21 @@ import api from '../api';
 import { TrashIcon, PrinterIcon } from './icons';
 import FeeReceipt from './FeeReceipt';
 import { Page } from '../App';
+import type {
+    InstallmentReadView,
+    StudentFeeSummary,
+    FeeReceiptModalData,
+} from '../types/fee';
+import {
+    buildReceiptDataFromApi,
+    formatCurrencyINR,
+    generateIdempotencyKey,
+    getInstallmentBadge,
+    getInstallmentView,
+    getReceiptLineOpeningAmount,
+    normalizePaymentAllocations,
+    summarizeStudentInstallments,
+} from '../utils/feeCalculations';
 
 // Removed monthOrder in favor of Sr based dynamic grouping
 
@@ -78,36 +93,8 @@ const createGroupedItem = (type: string, items: any[]) => {
     };
 };
 
-interface FeeStudent {
-    student_id: number;
-    name: string;
-    admNo: string;
-    class: string;
-    section: string;
-    total_fee: number;
-    paid_amount: number;
-    concession: number;
-    balance: number;
-    status: string;
-    fatherName: string;
-    fatherPhone: string | number;
-    branch: string;
-}
-
-interface FeeInstallment {
-    sr: number;
-    title: string;
-    payable: number;
-    paid: boolean;
-    paidAmount?: number;
-    dueAmount?: number;
-    paymentDate?: string;
-    student_fee_id?: number;
-    fee_type_id?: number;
-    month?: string;
-    concession?: number;
-    due_date?: string;
-}
+type FeeStudent = StudentFeeSummary;
+type FeeInstallment = InstallmentReadView;
 
 interface ConcessionItem {
     fee_type_id: number;
@@ -146,33 +133,30 @@ const InstallmentRow: React.FC<{
     onSelect: (sr: number) => void;
     isDisabled: boolean;
 }> = ({ installment, isSelected, onSelect, isDisabled }) => {
-    const { sr, title, payable, paid, paidAmount, dueAmount, concession } = installment;
+    const { sr, title } = installment;
+    const view = getInstallmentView(installment);
+    const badge = getInstallmentBadge(installment);
 
-    const due = dueAmount !== undefined ? dueAmount : (payable - (paidAmount || 0));
-    const isPartial = !paid && (paidAmount || 0) > 0;
-    const isFullyPaid = paid || due <= 0;
+    const isPartial = !view.isSettled && view.isPaidInCash;
+    const isFullyPaid = view.isSettled;
 
-    let details = `Payable = ${payable}`;
-    if (concession && concession > 0) {
-        details += `, Concession = ${concession}`;
-    }
+    let details = `Gross = ${view.grossFee}`;
+    if (view.concession > 0) details += `, Concession = ${view.concession}`;
+    if (view.netPayable !== null) details += `, Net = ${view.netPayable}`;
 
     let rowClass = "bg-white hover:bg-gray-50";
 
-    if (isFullyPaid) {
-        details = `Payable = ${payable}`;
-        if (concession && concession > 0) details += `, Concession = ${concession}`;
-        details += `, Paid = ${paidAmount || (payable - (concession || 0))}, Due = 0`;
+    if (view.hasBalanceDiscrepancy) {
+        details += `, Paid = ${view.paidAmount}, Due = ${view.calculatedDue} (Discrepancy)`;
+        rowClass = "bg-amber-50 text-amber-900 hover:bg-amber-100";
+    } else if (isFullyPaid) {
+        details += `, Paid = ${view.paidAmount}, Due = 0 (${badge.label})`;
         rowClass = "bg-green-100 text-green-800 hover:bg-green-200";
     } else if (isPartial) {
-        details = `Payable = ${payable}`;
-        if (concession && concession > 0) details += `, Concession = ${concession}`;
-        details += `, Paid = ${paidAmount}, Due = ${due}`;
+        details += `, Paid = ${view.paidAmount}, Due = ${view.calculatedDue}`;
         rowClass = "bg-red-50 text-red-800 hover:bg-red-100";
-    } else if (due > 0) {
-        details = `Payable = ${payable}`;
-        if (concession && concession > 0) details += `, Concession = ${concession}`;
-        details += `, Due = ${due}`;
+    } else if (view.calculatedDue > 0) {
+        details += `, Due = ${view.calculatedDue}`;
         rowClass = "bg-red-50 text-red-800 hover:bg-red-100";
     }
 
@@ -186,9 +170,12 @@ const InstallmentRow: React.FC<{
 
     return (
         <tr className={rowClass}>
-            <td className="border px-2 py-2 text-center">
+            <td
+                className="border px-2 py-2 text-center"
+                title={isDisabled ? "Pay previous installment(s) of this fee category in full first" : undefined}
+            >
                 {isFullyPaid ? (
-                    <span className="text-green-600 font-bold">✔</span>
+                    <span className="text-green-600 font-bold" title={badge.label}>✔</span>
                 ) : (
                     <input
                         type="checkbox"
@@ -200,7 +187,19 @@ const InstallmentRow: React.FC<{
                 )}
             </td>
             <td className="border px-2 py-2 text-center text-sm text-gray-600">{sr}</td>
-            <td className="border px-2 py-2 text-sm text-gray-800">{title}</td>
+            <td className="border px-2 py-2 text-sm text-gray-800">
+                {title}
+                {Number(installment.pending_concession_requested || 0) > 0 && (
+                    <span className="ml-2 inline-block rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-800">
+                        Pending Conc. Req: ₹{Number(installment.pending_concession_requested).toLocaleString('en-IN')}
+                    </span>
+                )}
+                {view.hasAnyAnomaly && (
+                    <span className="ml-2 inline-block rounded bg-amber-200 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                        Anomaly
+                    </span>
+                )}
+            </td>
             <td className="border px-2 py-2 text-xs text-gray-500">{details}</td>
         </tr>
     );
@@ -245,9 +244,12 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
     );
 
     const [installments, setInstallments] = useState<FeeInstallment[]>([]);
-    const [summary, setSummary] = useState({ totalPaids: 0, totalDue: 0, currentDue: 0 });
+    const [summary, setSummary] = useState({ totalPaids: 0, totalDue: 0, currentDue: 0, hasAnyAnomaly: false, hasBalanceDiscrepancy: false });
+    const [reconciliationBlockMessage, setReconciliationBlockMessage] = useState('');
+    const [idempotencyKey, setIdempotencyKey] = useState(() => generateIdempotencyKey());
 
     const [selectedIds, setSelectedIds] = useState<number[]>([]);
+    const [itemPayAmounts, setItemPayAmounts] = useState<Record<number, string>>({});
     const [selectedConcession, setSelectedConcession] = useState('0');
     const [appliedConcession, setAppliedConcession] = useState(0);
     const [itemConcessions, setItemConcessions] = useState<Record<number, number>>({});
@@ -301,14 +303,12 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
             return;
         }
 
-        const paymentsToDelete = paymentHistory.filter(p => p.receipt_no === receiptNo);
-
         try {
-            for (const p of paymentsToDelete) {
-                await api.delete(`/fees/payment/${p.payment_id}`, {
-                    data: { reason }
-                });
-            }
+            await api.post(`/fees/receipts/${encodeURIComponent(receiptNo)}/cancel`, {
+                reason,
+                student_id: selectedStudent?.student_id,
+                branch: selectedStudent?.branch,
+            });
 
             alert("Receipt cancelled successfully.");
             fetchPaymentHistory();
@@ -328,58 +328,79 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
         }
     };
 
-    const handlePrintHistoryReceipt = (receiptNo: string) => {
-        const payments = paymentHistory.filter(p => p.receipt_no === receiptNo);
-        if (payments.length === 0) return;
+    const handlePrintHistoryReceipt = async (receiptNo: string) => {
+        try {
+            const params: Record<string, any> = {};
+            if (selectedStudent?.branch) params.branch = selectedStudent.branch;
+            if (selectedStudent?.student_id) params.student_id = selectedStudent.student_id;
+            const res = await api.get(`/reports/fees/receipt/${receiptNo}`, { params });
+            const payments = res.data.items || [];
+            if (payments.length === 0) return;
 
-        const totalPaid = payments.reduce((sum, p) => sum + parseFloat(p.amount_paid), 0);
-        const totalConcession = payments.reduce((sum, p) => sum + parseFloat(p.concession_amount), 0);
-        const totalGross =
-            payments.reduce((sum, p) => sum + parseFloat(p.gross_amount || 0), 0) ||
-            totalPaid + totalConcession;
-        const totalDue = payments.reduce((sum, p) => sum + parseFloat(p.due_amount || 0), 0);
-        const netPayable = totalGross - totalConcession;
+            const enrichedPayments = payments.map((p: any) => {
+                const match = installments.find(
+                    i => i.title === p.installment || i.title === `${p.installment} Fee`
+                );
+                return {
+                    ...p,
+                    gross_amount: getReceiptLineOpeningAmount(p, res.data),
+                    sr: match ? match.sr : 0,
+                };
+            });
 
-        const enrichedPayments = payments.map(p => {
-            const match = installments.find(
-                i => i.title === p.installment || i.title === `${p.installment} Fee`
+            const groupedItems = groupInstallments(enrichedPayments);
+            setReceiptData(
+                buildReceiptDataFromApi(
+                    res.data,
+                    groupedItems.map((g) => ({ title: g.title, payable: g.payable })),
+                    receiptNo
+                )
             );
-            return { ...p, sr: match ? match.sr : 0 };
-        });
-
-        const groupedItems = groupInstallments(enrichedPayments);
-
-        const items = groupedItems.map((g, index) => ({
-            sr: index + 1,
-            title: g.title,
-            payable: g.payable,
-            dueAmount: 0,
-            paidAmount: g.amount,
-            concession: g.concession,
-            paid: true
-        }));
-
-        const data = {
-            studentName: selectedStudent?.name,
-            fatherName: selectedStudent?.fatherName,
-            fatherPhone: selectedStudent?.fatherPhone,
-            admissionNo: selectedStudent?.admNo,
-            branch: selectedStudent?.branch,
-            className: selectedStudent?.class,
-            receiptNo: receiptNo,
-            paymentDate: payments[0].payment_date,
-            paymentMode: payments[0].mode,
-            paymentNote: "",
-            items,
-            amount: totalGross,
-            concession: totalConcession,
-            payable: netPayable,
-            paid: totalPaid,
-            due: totalDue
-        };
-
-        setReceiptData(data);
-        setShowReceipt(true);
+            setShowReceipt(true);
+            setShowHistory(false);
+        } catch (err) {
+            console.error('Error loading canonical history receipt:', err);
+            const payments = paymentHistory.filter(p => p.receipt_no === receiptNo);
+            if (payments.length === 0) return;
+            const totalPaid = payments.reduce((sum, p) => sum + parseFloat(p.amount_paid), 0);
+            const totalConcession = payments.reduce((sum, p) => sum + parseFloat(p.concession_amount), 0);
+            const totalGross =
+                payments.reduce((sum, p) => sum + parseFloat(p.gross_amount || 0), 0) ||
+                totalPaid + totalConcession;
+            const totalDue = payments.reduce((sum, p) => sum + parseFloat(p.due_amount || 0), 0);
+            const enrichedPayments = payments.map(p => {
+                const match = installments.find(
+                    i => i.title === p.installment || i.title === `${p.installment} Fee`
+                );
+                return {
+                    ...p,
+                    gross_amount: getReceiptLineOpeningAmount(p),
+                    sr: match ? match.sr : 0,
+                };
+            });
+            const groupedItems = groupInstallments(enrichedPayments);
+            const data: FeeReceiptModalData = {
+                studentName: selectedStudent?.name || '',
+                fatherName: selectedStudent?.fatherName || '',
+                fatherPhone: selectedStudent?.fatherPhone || '',
+                admissionNo: selectedStudent?.admNo || '',
+                branch: selectedStudent?.branch || '',
+                className: selectedStudent?.class || '',
+                receiptNo: receiptNo,
+                paymentDate: payments[0].payment_date,
+                paymentMode: payments[0].mode,
+                paymentNote: '',
+                items: groupedItems.map((g) => ({ title: g.title, payable: g.payable })),
+                amount: totalGross,
+                concession: totalConcession,
+                payable: totalGross - totalConcession,
+                paid: totalPaid,
+                due: totalDue
+            };
+            setReceiptData(data);
+            setShowReceipt(true);
+            setShowHistory(false);
+        }
     };
 
     const filteredInstallments = useMemo(() => {
@@ -549,34 +570,118 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
     }, [selectedStudent]);
 
     useEffect(() => {
-        if (!installments || installments.length === 0) {
-            setSummary({ totalPaids: 0, totalDue: 0, currentDue: 0 });
-            return;
-        }
-        const paids = installments
-            .filter(i => i.paid)
-            .reduce((sum, i) => sum + (i.paidAmount || i.payable), 0);
-        const dues = installments.filter(i => !i.paid);
-        const totalDue = dues.reduce((sum, i) => sum + i.payable, 0);
-        const currentDue = dues.length > 0 ? dues[0].payable : 0;
-        setSummary({ totalPaids: paids, totalDue, currentDue });
+        setReconciliationBlockMessage('');
+        setSummary(summarizeStudentInstallments(installments));
     }, [installments]);
 
-    const handleSelect = (sr: number) => {
-        setSelectedIds(prev => {
-            const isCurrentlySelected = prev.includes(sr);
-            if (isCurrentlySelected) {
-                return prev.filter(id => id < sr);
+    const isInstallmentFullyCovered = (
+        inst: FeeInstallment,
+        selIds: number[],
+        payMap: Record<number, string>,
+        concMap: Record<number, number>
+    ): boolean => {
+        const view = getInstallmentView(inst);
+        if (view.isSettled) return true;
+        if (!selIds.includes(inst.sr)) return false;
+        const conc = concMap[inst.sr] || 0;
+        const payNow = Number(payMap[inst.sr] ?? 0);
+        return (Number.isFinite(payNow) ? payNow : 0) + conc >= view.calculatedDue - 0.01;
+    };
+
+    const isInstallmentSelectable = (inst: FeeInstallment): boolean => {
+        const view = getInstallmentView(inst);
+        if (view.isSettled) return false;
+        const idx = installments.findIndex(i => i.sr === inst.sr);
+        if (idx <= 0) return true;
+        return installments
+            .slice(0, idx)
+            .filter(p => p.fee_type_id === inst.fee_type_id)
+            .every(p => isInstallmentFullyCovered(p, selectedIds, itemPayAmounts, itemConcessions));
+    };
+
+    const pruneLaterSameCategorySelections = (
+        candidateIds: number[],
+        payMap: Record<number, string>,
+        concMap: Record<number, number>
+    ) => {
+        const validSet = new Set<number>();
+        const nextPay: Record<number, string> = { ...payMap };
+        const nextConc: Record<number, number> = { ...concMap };
+
+        for (let i = 0; i < installments.length; i++) {
+            const inst = installments[i];
+            if (!candidateIds.includes(inst.sr)) continue;
+            const earlierSameTypeCleared = installments
+                .slice(0, i)
+                .filter(p => p.fee_type_id === inst.fee_type_id)
+                .every(p => {
+                    const v = getInstallmentView(p);
+                    if (v.isSettled) return true;
+                    if (!validSet.has(p.sr)) return false;
+                    const conc = nextConc[p.sr] || 0;
+                    const payNow = Number(nextPay[p.sr] ?? 0);
+                    return (Number.isFinite(payNow) ? payNow : 0) + conc >= v.calculatedDue - 0.01;
+                });
+
+            if (earlierSameTypeCleared) {
+                validSet.add(inst.sr);
             } else {
-                return [...prev, sr].sort((a, b) => a - b);
+                delete nextPay[inst.sr];
+                delete nextConc[inst.sr];
             }
-        });
+        }
+        return {
+            ids: installments.filter(i => validSet.has(i.sr)).map(i => i.sr),
+            payMap: nextPay,
+            concMap: nextConc,
+        };
+    };
+
+    const handleSelect = (sr: number) => {
+        const inst = installments.find(i => i.sr === sr);
+        if (!inst) return;
+        const isCurrentlySelected = selectedIds.includes(sr);
+        if (isCurrentlySelected) {
+            const rawNextIds = selectedIds.filter(id => id !== sr);
+            const rawNextPay = { ...itemPayAmounts };
+            delete rawNextPay[sr];
+            const rawNextConc = { ...itemConcessions };
+            delete rawNextConc[sr];
+
+            const pruned = pruneLaterSameCategorySelections(rawNextIds, rawNextPay, rawNextConc);
+            setSelectedIds(pruned.ids);
+            setItemPayAmounts(pruned.payMap);
+            setItemConcessions(pruned.concMap);
+            setAppliedConcession(
+                Object.values(pruned.concMap).reduce((s, v) => s + (Number(v) || 0), 0)
+            );
+        } else {
+            if (!isInstallmentSelectable(inst)) {
+                alert("Please select and pay earlier installment(s) of this fee category in full first.");
+                return;
+            }
+            const nextIds = [...selectedIds, sr].sort((a, b) => a - b);
+            const conc = itemConcessions[sr] || 0;
+            const defaultPay = Math.max(0, getInstallmentView(inst).calculatedDue - conc);
+            setSelectedIds(nextIds);
+            setItemPayAmounts(prev => ({
+                ...prev,
+                [sr]: String(Math.round(defaultPay * 100) / 100),
+            }));
+        }
     };
 
     const handleApplyConcession = () => {
         if (selectedConcession === '0') {
             setAppliedConcession(0);
             setItemConcessions({});
+            setItemPayAmounts(prev => {
+                const updated: Record<number, string> = { ...prev };
+                for (const item of installments.filter(i => selectedIds.includes(i.sr))) {
+                    updated[item.sr] = String(getInstallmentView(item).calculatedDue);
+                }
+                return updated;
+            });
             return;
         }
 
@@ -600,8 +705,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                     skippedItems.push(`${item.title} (Due: ${item.due_date})`);
                     continue;
                 }
-                const amountToPay =
-                    item.dueAmount !== undefined && item.dueAmount > 0 ? item.dueAmount : item.payable;
+                const amountToPay = getInstallmentView(item).calculatedDue;
                 let discount = 0;
                 if (concession.is_percentage) {
                     discount = amountToPay * (rule.percentage / 100);
@@ -616,6 +720,18 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
 
         setItemConcessions(newItemConcessions);
         setAppliedConcession(totalDiscount);
+        setItemPayAmounts(prev => {
+            const nextPay = { ...prev };
+            for (const item of selectedItemsList) {
+                const maxPay = Math.max(
+                    0,
+                    getInstallmentView(item).calculatedDue - (newItemConcessions[item.sr] || 0)
+                );
+                const cur = Number(prev[item.sr] ?? maxPay);
+                nextPay[item.sr] = String(Math.round(Math.min(cur, maxPay) * 100) / 100);
+            }
+            return nextPay;
+        });
 
         if (skippedItems.length > 0) {
             alert(
@@ -627,20 +743,55 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
     const selectedItems = installments.filter(i => selectedIds.includes(i.sr));
 
     const amount = selectedItems.reduce((sum, item) => {
-        const amountToPay =
-            item.dueAmount !== undefined && item.dueAmount > 0 ? item.dueAmount : item.payable;
-        return sum + amountToPay;
+        return sum + getInstallmentView(item).calculatedDue;
     }, 0);
 
-    const payable = amount - appliedConcession;
-    const due = payable - Number(paidInput);
+    const payable = Math.max(0, amount - appliedConcession);
+    const due = Math.max(0, payable - (Number(paidInput) || 0));
 
     useEffect(() => {
-        setPaidInput(String(payable > 0 ? payable : 0));
-    }, [payable, selectedIds]);
+        if (selectedIds.length === 0) {
+            setPaidInput('0');
+            return;
+        }
+        const totalFromItems = selectedItems.reduce((sum, item) => {
+            const maxPay = Math.max(
+                0,
+                getInstallmentView(item).calculatedDue - (itemConcessions[item.sr] || 0)
+            );
+            const raw = itemPayAmounts[item.sr];
+            const val = raw !== undefined && raw !== '' ? Math.min(Math.max(0, Number(raw) || 0), maxPay) : 0;
+            return sum + val;
+        }, 0);
+        setPaidInput(String(Math.round(totalFromItems * 100) / 100));
+    }, [selectedIds, itemPayAmounts, itemConcessions]);
+
+    const handleItemPayAmountChange = (item: FeeInstallment, rawValue: string) => {
+        let nextVal = rawValue;
+        if (rawValue !== '') {
+            const num = Number(rawValue);
+            if (Number.isNaN(num) || num < 0) return;
+            const maxPay = Math.max(
+                0,
+                getInstallmentView(item).calculatedDue - (itemConcessions[item.sr] || 0)
+            );
+            nextVal = num > maxPay ? String(maxPay) : rawValue;
+        }
+        const nextPayMap = { ...itemPayAmounts, [item.sr]: nextVal };
+        const pruned = pruneLaterSameCategorySelections(selectedIds, nextPayMap, itemConcessions);
+        setSelectedIds(pruned.ids);
+        setItemPayAmounts(pruned.payMap);
+        if (Object.keys(pruned.concMap).length !== Object.keys(itemConcessions).length) {
+            setItemConcessions(pruned.concMap);
+            setAppliedConcession(
+                Object.values(pruned.concMap).reduce((s, v) => s + (Number(v) || 0), 0)
+            );
+        }
+    };
 
     const handleReset = () => {
         setSelectedIds([]);
+        setItemPayAmounts({});
         setSelectedConcession('0');
         setAppliedConcession(0);
         setItemConcessions({});
@@ -654,6 +805,8 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
         setChequeNo('');
         setBankName('');
         setChequeDate('');
+        setReconciliationBlockMessage('');
+        setIdempotencyKey(generateIdempotencyKey());
     };
 
     const handleTakeFee = async () => {
@@ -662,40 +815,66 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
             return;
         }
 
-        const confirmPayment = window.confirm('Are you sure you want to collect ₹' + payable + ' from ' + selectedStudent.name + '?'
-        )
-
-        if (!confirmPayment) return;
-        if (isCollectingFee) return;
-        setIsCollectingFee(true);
-
-        try {
-            let remainingAmount = Number(paidInput);
-
-            const feeAllocations = selectedItems.map((item: FeeInstallment) => {
+        const rawAllocations = selectedItems
+            .map((item: FeeInstallment) => {
                 const currentConcession = itemConcessions[item.sr] || 0;
-                let grossAmountNeeded =
-                    item.dueAmount !== undefined && item.dueAmount > 0 ? item.dueAmount : item.payable;
-                const amountNeeded = Math.max(0, grossAmountNeeded - currentConcession);
-                const allocatedAmount = Math.min(amountNeeded, remainingAmount);
-                remainingAmount -= allocatedAmount;
+                const maxAllowed = Math.max(0, getInstallmentView(item).calculatedDue - currentConcession);
+                const enteredPay = Number(itemPayAmounts[item.sr] || 0);
+                const allocatedAmount = Math.min(maxAllowed, Math.max(0, Number.isFinite(enteredPay) ? enteredPay : 0));
                 return {
                     student_fee_id: item.student_fee_id,
                     amount: allocatedAmount,
                     concession_amount: currentConcession
                 };
-            });
+            })
+            .filter(a => a.amount > 0 || a.concession_amount > 0);
+
+        if (rawAllocations.length === 0) {
+            alert('Please enter a positive payment amount on at least one selected installment.');
+            return;
+        }
+
+        // Verify sequential full payment within each fee_type_id category
+        for (const item of selectedItems) {
+            const idx = installments.findIndex(i => i.sr === item.sr);
+            const earlierUnpaid = installments
+                .slice(0, idx)
+                .filter(p => p.fee_type_id === item.fee_type_id)
+                .find(p => !isInstallmentFullyCovered(p, selectedIds, itemPayAmounts, itemConcessions));
+            if (earlierUnpaid) {
+                alert(
+                    `To pay "${item.title}", please select and pay earlier installment "${earlierUnpaid.title}" in full first.`
+                );
+                return;
+            }
+        }
+
+        const totalCollectNow = rawAllocations.reduce((s, a) => s + a.amount, 0);
+        const confirmPayment = window.confirm(
+            'Are you sure you want to collect ' + formatCurrencyINR(totalCollectNow) + ' from ' + selectedStudent.name + '?'
+        );
+
+        if (!confirmPayment) return;
+        if (isCollectingFee) return;
+        setIsCollectingFee(true);
+        setReconciliationBlockMessage('');
+
+        try {
+            const feeAllocations = normalizePaymentAllocations(rawAllocations);
 
             const globalBranch = localStorage.getItem('currentBranch') || 'All';
             const branchParam =
                 globalBranch === "All Branches" || globalBranch === "All" ? "All" : globalBranch;
             const response = await api.post(`/fees/payment?branch=${branchParam}`, {
                 student_id: selectedStudent.student_id,
-                amount_paid: Number(paidInput),
+                amount_paid: totalCollectNow.toFixed(2),
+                idempotency_key: idempotencyKey,
                 payment_mode: paymentMode,
                 payment_date: paymentDate,
                 note: paymentNote,
                 receipt_no: schoolReceiptNo,
+                external_transaction_reference: transactionId,
+                external_transaction_description: transactionIdDescription,
                 transaction_id: transactionId,
                 transaction_id_description: transactionIdDescription,
                 cheque_no: chequeNo,
@@ -705,44 +884,76 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
             });
 
             const realReceiptNo = response.data.receipt_no;
+            setIdempotencyKey(generateIdempotencyKey());
 
-            const receiptLineItemsRaw = selectedItems.map((item: FeeInstallment, index: number) => {
-                const alloc = feeAllocations[index];
-                const feeTypeMatch = feeTypes.find(ft => ft.id === item.fee_type_id);
-                return {
-                    installment: item.title,
-                    fee_type: feeTypeMatch?.fee_type || "Tuition Fee",
-                    sr: item.sr,
-                    amount_paid: alloc.amount,
-                    concession_amount: alloc.concession_amount,
-                    gross_amount:
-                        item.dueAmount !== undefined && item.dueAmount > 0 ? item.dueAmount : item.payable
-                };
-            });
+            const receiptLineItemsRaw = selectedItems
+                .map((item: FeeInstallment) => {
+                    const alloc = feeAllocations.find(a => a.student_fee_id === item.student_fee_id);
+                    if (!alloc) return null;
+                    const feeTypeMatch = feeTypes.find(ft => ft.id === item.fee_type_id);
+                    return {
+                        installment: item.title,
+                        fee_type: feeTypeMatch?.fee_type || "Tuition Fee",
+                        sr: item.sr,
+                        amount_paid: parseFloat(alloc.amount),
+                        concession_amount: parseFloat(alloc.concession_amount),
+                        gross_amount: getInstallmentView(item).calculatedDue
+                    };
+                })
+                .filter((x): x is NonNullable<typeof x> => x !== null);
             const groupedReceiptItems = groupInstallments(receiptLineItemsRaw);
 
-            const data = {
-                studentName: selectedStudent.name,
-                fatherName: selectedStudent.fatherName,
-                fatherPhone: selectedStudent.fatherPhone,
-                admissionNo: selectedStudent.admNo,
-                branch: selectedStudent.branch,
-                className: selectedStudent.class,
-                receiptNo: realReceiptNo,
-                paymentDate,
-                paymentMode,
-                paymentNote,
-                chequeNo,
-                bankName,
-                chequeDate,
-                items: groupedReceiptItems,
-                amount,
-                concession: appliedConcession,
-                payable,
-                paid: Number(paidInput),
-                due
-            };
-            setReceiptData(data);
+            if (response.data.reconciliation_warning) {
+                setReconciliationBlockMessage(
+                    'Payment recorded. Note: One or more installments have a historical ledger discrepancy flagged for Admin reconciliation.'
+                );
+            }
+
+            if (response.data.receipt) {
+                setReceiptData(
+                    buildReceiptDataFromApi(
+                        response.data.receipt,
+                        groupedReceiptItems.map(g => ({ title: g.title, payable: g.payable })),
+                        realReceiptNo
+                    )
+                );
+            } else {
+                try {
+                    const receiptRes = await api.get(`/reports/fees/receipt/${realReceiptNo}`, {
+                        params: { student_id: selectedStudent.student_id, branch: selectedStudent.branch }
+                    });
+                    setReceiptData(
+                        buildReceiptDataFromApi(
+                            receiptRes.data,
+                            groupedReceiptItems.map(g => ({ title: g.title, payable: g.payable })),
+                            realReceiptNo
+                        )
+                    );
+                } catch {
+                    setReceiptData({
+                        studentName: selectedStudent.name,
+                        fatherName: selectedStudent.fatherName,
+                        fatherPhone: selectedStudent.fatherPhone,
+                        admissionNo: selectedStudent.admNo,
+                        branch: selectedStudent.branch,
+                        className: selectedStudent.class,
+                        receiptNo: realReceiptNo,
+                        paymentDate,
+                        paymentMode,
+                        paymentNote,
+                        chequeNo,
+                        bankName,
+                        chequeDate,
+                        externalTransactionReference: transactionId,
+                        items: groupedReceiptItems.map(g => ({ title: g.title, payable: g.payable })),
+                        amount,
+                        concession: appliedConcession,
+                        payable,
+                        paid: Number(paidInput),
+                        due
+                    });
+                }
+            }
             setShowReceipt(true);
 
             const params = new URLSearchParams();
@@ -760,7 +971,8 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
             setInstallments(instResponse.data.installments || []);
         } catch (error: any) {
             console.error('Error recording payment:', error);
-            alert(error.response?.data?.error || "Failed to record payment");
+            const errMsg = error.response?.data?.error || "Failed to record payment";
+            alert(errMsg);
         } finally {
             setIsCollectingFee(false);
         }
@@ -853,6 +1065,18 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                                 </div>
                             </div>
 
+                            {reconciliationBlockMessage && (
+                                <div className="rounded border border-amber-400 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                                    <strong>Ledger Notice:</strong> {reconciliationBlockMessage}
+                                </div>
+                            )}
+
+                            {selectedStudent && summary.hasAnyAnomaly && (
+                                <div className="rounded border border-amber-400 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                                    Historical fee discrepancy or anomaly detected on one or more installments. Canonical calculated due amounts are shown below.
+                                </div>
+                            )}
+
                             {selectedStudent && (
                                 <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
                                     <InfoCard
@@ -920,25 +1144,15 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                                         <tbody>
                                             {selectedStudent ? (
                                                 filteredInstallments.length > 0 ? (
-                                                    filteredInstallments.map((inst, index) => {
-                                                        const isPaid = inst.paid;
-                                                        let isDisabled = false;
-                                                        if (!isPaid) {
-                                                            const allPreviousCleared = filteredInstallments
-                                                                .slice(0, index)
-                                                                .every(p => p.paid || selectedIds.includes(p.sr));
-                                                            if (!allPreviousCleared) isDisabled = true;
-                                                        }
-                                                        return (
-                                                            <InstallmentRow
-                                                                key={inst.sr}
-                                                                installment={inst}
-                                                                isSelected={selectedIds.includes(inst.sr)}
-                                                                onSelect={handleSelect}
-                                                                isDisabled={isDisabled}
-                                                            />
-                                                        );
-                                                    })
+                                                    filteredInstallments.map((inst) => (
+                                                        <InstallmentRow
+                                                            key={inst.sr}
+                                                            installment={inst}
+                                                            isSelected={selectedIds.includes(inst.sr)}
+                                                            onSelect={handleSelect}
+                                                            isDisabled={!inst.paid && !isInstallmentSelectable(inst)}
+                                                        />
+                                                    ))
                                                 ) : (
                                                     <tr>
                                                         <td colSpan={4} className="text-center p-4 text-gray-500">
@@ -1004,33 +1218,57 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                                                 <th className="border p-2 text-left font-medium text-gray-600">Title</th>
                                                 <th className="border p-2 text-right font-medium text-gray-600">Payable</th>
                                                 <th className="border p-2 text-right font-medium text-gray-600">Paid</th>
+                                                <th className="border p-2 text-right font-medium text-gray-600">Paying</th>
                                                 <th className="border p-2 text-right font-medium text-gray-600">Due</th>
-                                                <th className="border p-2 w-32 font-medium text-gray-600">+ Extra Charge</th>
+                                                <th className="border p-2 w-28 font-medium text-gray-600">+ Extra Charge</th>
                                             </tr>
                                         </thead>
                                         <tbody>
                                             {selectedItems.length > 0 ? (
                                                 selectedItems.map(item => {
-                                                    const displayAmount =
-                                                        item.dueAmount !== undefined && item.dueAmount > 0
-                                                            ? item.dueAmount
-                                                            : item.payable;
-                                                    const paidAlready = item.paidAmount || 0;
-                                                    const dueRemaining = item.dueAmount || 0;
+                                                    const view = getInstallmentView(item);
+                                                    const itemConc = itemConcessions[item.sr] || 0;
+                                                    const maxPay = Math.max(0, view.calculatedDue - itemConc);
+                                                    const enteredPay = Number(itemPayAmounts[item.sr] || 0);
+                                                    const payingNow = Math.min(maxPay, Math.max(0, Number.isFinite(enteredPay) ? enteredPay : 0));
+                                                    const rowDueAfterPaying = Math.max(0, maxPay - payingNow);
                                                     return (
                                                         <tr key={item.sr}>
-                                                            <td className="border p-2"></td>
+                                                            <td className="border p-2 text-center">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => handleSelect(item.sr)}
+                                                                    className="text-red-500 hover:text-red-700 text-xs font-bold"
+                                                                    title="Remove from receipt"
+                                                                >
+                                                                    ✕
+                                                                </button>
+                                                            </td>
                                                             <td className="border p-2">{item.title}</td>
-                                                            <td className="border p-2 text-right">{displayAmount.toFixed(0)}</td>
-                                                            <td className="border p-2 text-right">{paidAlready.toFixed(0)}</td>
-                                                            <td className="border p-2 text-right">{dueRemaining.toFixed(0)}</td>
+                                                            <td className="border p-2 text-right">{(view.netPayable ?? view.grossFee).toFixed(0)}</td>
+                                                            <td className="border p-2 text-right">{view.paidAmount.toFixed(0)}</td>
+                                                            <td className="border p-1.5 text-right">
+                                                                <input
+                                                                    type="number"
+                                                                    min="0"
+                                                                    max={maxPay}
+                                                                    step="any"
+                                                                    value={itemPayAmounts[item.sr] ?? ''}
+                                                                    onChange={(e) => handleItemPayAmountChange(item, e.target.value)}
+                                                                    className="w-24 border border-gray-300 rounded px-2 py-1 text-right font-semibold text-gray-900 focus:outline-none focus:ring-1 focus:ring-violet-500"
+                                                                    title={`Max allowed: ₹${maxPay}`}
+                                                                />
+                                                            </td>
+                                                            <td className="border p-2 text-right font-semibold text-red-600">
+                                                                {Math.round(rowDueAfterPaying * 100) / 100}
+                                                            </td>
                                                             <td className="border p-2"></td>
                                                         </tr>
                                                     );
                                                 })
                                             ) : (
                                                 <tr>
-                                                    <td className="border p-2 h-8 text-center text-gray-400" colSpan={6}>
+                                                    <td className="border p-2 h-8 text-center text-gray-400" colSpan={7}>
                                                         Select installments to pay
                                                     </td>
                                                 </tr>
@@ -1055,17 +1293,9 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                                     </div>
                                     <div className="flex justify-between items-center text-sm border-t pt-2">
                                         <span className="text-gray-600">Paid</span>
-                                        <div className="flex items-center">
-                                            <input
-                                                type="text"
-                                                value={paidInput}
-                                                onChange={e => setPaidInput(e.target.value)}
-                                                className="w-24 px-2 py-1 border border-gray-300 rounded-md shadow-sm text-right focus:outline-none focus:ring-violet-500 focus:border-violet-500"
-                                            />
-                                            <button className="ml-2 px-3 py-1 bg-green-500 text-white rounded-md text-lg font-bold hover:bg-green-600">
-                                                =
-                                            </button>
-                                        </div>
+                                        <span className="font-semibold text-gray-800">
+                                            {(Number(paidInput) || 0).toLocaleString()}
+                                        </span>
                                     </div>
                                     <div className="flex justify-between items-center text-sm font-semibold text-red-600 border-t pt-2">
                                         <span>Due (Payable - Paid)</span>
@@ -1075,9 +1305,6 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                             </div>
 
                             <div className="border rounded-lg p-4 space-y-4 bg-gray-50/50 shadow-sm">
-                                <div className="text-center text-sm text-orange-600 bg-orange-100 p-2 rounded-md">
-                                    Hit "ENTER" or Equal(=) button after entering "Paid" amount
-                                </div>
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                     <div>
                                         <label className="block text-sm font-medium text-gray-700">Payment Mode*</label>
@@ -1294,7 +1521,11 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                                         const match = installments.find(
                                             i => i.title === p.installment || i.title === `${p.installment} Fee`
                                         );
-                                        return { ...p, sr: match ? match.sr : 0 };
+                                        return {
+                                            ...p,
+                                            gross_amount: getReceiptLineOpeningAmount(p),
+                                            sr: match ? match.sr : 0,
+                                        };
                                     });
 
                                     const groupedDetails = groupInstallments(enrichedGroup);

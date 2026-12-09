@@ -524,16 +524,27 @@ def aggregate_receipt_with_integrity(
         consolidated_net_payable = float(quantize_money(consolidated_net_acc))
         consolidated_due = float(quantize_money(consolidated_due_acc))
 
-    # Provisional prior-payment estimation
+    # Persisted Phase 2 prior_paid_amount vs provisional legacy estimation
     previously_paid: float | None = None
     cumulative_paid: float | None = None
     is_prior_paid_estimated = True
     prior_paid_estimation_method = "UNAVAILABLE_AMBIGUOUS"
 
+    persisted_prior_values = [getattr(p, "prior_paid_amount", None) for p in receipt_payments]
+    all_persisted_prior = bool(receipt_payments) and all(v is not None for v in persisted_prior_values)
+
     if has_conflict or has_duplicate_lines or has_ambiguous_match:
         previously_paid = None
         cumulative_paid = None
         prior_paid_estimation_method = "UNAVAILABLE_AMBIGUOUS"
+    elif all_persisted_prior:
+        prior_sum = quantize_money(
+            sum((quantize_money(to_decimal(v) or ZERO) for v in persisted_prior_values), ZERO)
+        )
+        previously_paid = float(prior_sum)
+        cumulative_paid = float(quantize_money(prior_sum + legacy_paid))
+        is_prior_paid_estimated = False
+        prior_paid_estimation_method = "PERSISTED_SNAPSHOT"
     elif all_student_active_payments is None:
         previously_paid = None
         cumulative_paid = None
@@ -578,7 +589,22 @@ def aggregate_receipt_with_integrity(
         for s in snaps
     ]
 
+    receipt_txn_ids = {
+        getattr(p, "receipt_transaction_id", None)
+        for p in receipt_payments
+        if getattr(p, "receipt_transaction_id", None) is not None
+    }
+    receipt_transaction_id = next(iter(receipt_txn_ids)) if len(receipt_txn_ids) == 1 else None
+    ext_ref = None
+    ext_desc = None
+    if receipt_payments:
+        ext_ref = getattr(receipt_payments[0], "TransactionDetails", None)
+        ext_desc = getattr(receipt_payments[0], "transaction_ref", None)
+
     return {
+        "receipt_transaction_id": receipt_transaction_id,
+        "external_transaction_reference": ext_ref,
+        "external_transaction_description": ext_desc,
         "legacy_gross": float(legacy_gross),
         "legacy_concession": float(legacy_concession),
         "legacy_net_sum": float(legacy_net_sum),

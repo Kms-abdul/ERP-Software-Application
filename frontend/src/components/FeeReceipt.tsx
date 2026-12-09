@@ -1,31 +1,33 @@
 import React from 'react';
 import ReceiptLogo from '../images/Receiptlogo.png';
 import { formatReportBranch } from '../utils/branchHelper';
+import type { FeeReceiptModalData } from '../types/fee';
+import { formatCurrencyINR, getReceiptProgressiveTotals } from '../utils/feeCalculations';
 
 interface FeeReceiptProps {
   onClose: () => void;
-  receiptData: {
-    studentName: string;
-    fatherName: string;
-    fatherPhone: string | number;
-    admissionNo: string;
-    branch: string;
-    className: string;
-    receiptNo: string;
-    paymentDate: string;
-    paymentMode: string;
-    paymentNote: string;
-    items: { title: string; payable: number }[];
-    amount: number;
-    concession: number;
-    payable: number;
-    paid: number;
-    due: number;
-  };
+  receiptData: FeeReceiptModalData;
 }
 
-const ReceiptTemplate = ({ data, copyType, logo }: { data: any, copyType: string, logo: string }) => {
-  const { studentName, fatherName, fatherPhone, admissionNo, branch, className, receiptNo, paymentDate, paymentMode, paymentNote, items, amount, concession, payable } = data;
+const ReceiptTemplate = ({ data, copyType, logo }: { data: FeeReceiptModalData, copyType: string, logo: string }) => {
+  const {
+    studentName,
+    fatherName,
+    fatherPhone,
+    admissionNo,
+    branch,
+    className,
+    receiptNo,
+    paymentDate,
+    paymentMode,
+    paymentNote,
+    items,
+  } = data;
+
+  const hasConflict = Boolean(data.hasObligationSnapshotConflict);
+  const progressive = getReceiptProgressiveTotals(data);
+  const formatMaybeNegativeConcession = (val: number | null | undefined) =>
+    val === null || val === undefined ? 'Unavailable (Conflict)' : `- ${formatCurrencyINR(val)}`;
 
   const formatDate = (dateString: string) => {
     if (!dateString) return '';
@@ -46,6 +48,11 @@ const ReceiptTemplate = ({ data, copyType, logo }: { data: any, copyType: string
       <hr className="my-6" />
 
       {/* Student & Receipt Info */}
+      {hasConflict && (
+        <div className="mb-4 rounded border border-amber-400 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+          Conflicting historical obligation snapshots detected in this receipt. Consolidated totals are marked unavailable to prevent double-counting.
+        </div>
+      )}
       <div className="flex justify-between text-lg mb-2">
         <div>
           <p><strong className="font-semibold w-24 inline-block">Student:</strong> {studentName}</p>
@@ -76,7 +83,7 @@ const ReceiptTemplate = ({ data, copyType, logo }: { data: any, copyType: string
             <tr key={index} className="border-b">
               <td className="px-4 py-3">{index + 1}</td>
               <td className="px-4 py-3 font-medium">{item.title}</td>
-              <td className="px-4 py-3 text-right font-mono">₹{item.payable.toLocaleString('en-IN')}</td>
+              <td className="px-4 py-3 text-right font-mono">{formatCurrencyINR(item.payable)}</td>
             </tr>
           ))}
         </tbody>
@@ -90,23 +97,19 @@ const ReceiptTemplate = ({ data, copyType, logo }: { data: any, copyType: string
         <div className="w-1/2 text-sm">
           <div className="flex justify-between border-b pb-1 mb-1">
             <span className="text-gray-600">Total Amount:</span>
-            <span className="font-mono text-right">₹{amount.toLocaleString('en-IN')}</span>
+            <span className="font-mono text-right font-semibold">{formatCurrencyINR(progressive.totalAmount)}</span>
           </div>
           <div className="flex justify-between border-b pb-1 mb-1">
             <span className="text-gray-600">Concession:</span>
-            <span className="font-mono text-right">- ₹{concession.toLocaleString('en-IN')}</span>
-          </div>
-          <div className="flex justify-between font-bold text-base border-b pb-1 mb-1">
-            <span>Net Payable:</span>
-            <span className="font-mono text-right">₹{payable.toLocaleString('en-IN')}</span>
+            <span className="font-mono text-right">{formatMaybeNegativeConcession(progressive.concession)}</span>
           </div>
           <div className="flex justify-between font-bold text-base text-green-700 border-b pb-1 mb-1">
             <span>Paid Amount:</span>
-            <span className="font-mono text-right">₹{data.paid.toLocaleString('en-IN')}</span>
+            <span className="font-mono text-right">{formatCurrencyINR(progressive.paid)}</span>
           </div>
           <div className="flex justify-between font-bold text-base text-red-700">
             <span>Balance Due:</span>
-            <span className="font-mono text-right">₹{data.due.toLocaleString('en-IN')}</span>
+            <span className="font-mono text-right">{formatCurrencyINR(progressive.due)}</span>
           </div>
         </div>
       </div>

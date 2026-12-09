@@ -197,11 +197,11 @@ const SearchStudent: React.FC = () => {
             const installments = (feeRes.data.installments || []).map((item: any) => ({
                 sr: Number(item.sr || 0),
                 title: item.title || '-',
-                payable: Number(item.payable || 0),
+                payable: Number(item.net_payable ?? item.payable ?? 0),
                 paidAmount: Number(item.paidAmount || 0),
-                dueAmount: Number(item.dueAmount || 0),
+                dueAmount: Number(item.calculated_due_amount ?? item.dueAmount ?? 0),
                 concession: Number(item.concession || 0),
-                status: item.status || 'Pending',
+                status: item.balance_status || item.status || 'Pending',
                 month: item.month || '',
             }));
 

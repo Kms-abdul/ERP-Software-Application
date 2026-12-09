@@ -138,7 +138,9 @@ const FeeConcessionReport: React.FC = () => {
             'Assigned By': r.assigned_by,
             'Total Gross Fee': r.total_gross,
             'Total Concession': r.total_concession,
-            'Total Paid': r.total_paid
+            'Net Payable': r.net_payable ?? r.total_gross,
+            'Total Paid': r.total_paid,
+            'Calculated Due': r.calculated_due_amount ?? 0
         }));
         const ws = XLSX.utils.json_to_sheet(data);
         const wb = XLSX.utils.book_new();
@@ -152,7 +154,7 @@ const FeeConcessionReport: React.FC = () => {
         doc.setFontSize(16);
         doc.text(`${getReportHeaderBranch()} - Fee Concession Report`, 14, 15);
 
-        const tableColumn = ["S.No", "Student Name", "Adm No.", "Class", "Branch", "Contact", "Type", "Assigned By", "Gross", "Concession", "Paid"];
+        const tableColumn = ["S.No", "Student Name", "Adm No.", "Class", "Branch", "Contact", "Type", "Assigned By", "Gross", "Concession", "Net Payable", "Paid", "Due"];
         const tableRows = filteredConcessions.map((r, idx) => [
             idx + 1,
             r.student_name,
@@ -164,7 +166,9 @@ const FeeConcessionReport: React.FC = () => {
             r.assigned_by,
             r.total_gross,
             r.total_concession,
-            r.total_paid
+            r.net_payable ?? r.total_gross,
+            r.total_paid,
+            r.calculated_due_amount ?? 0
         ]);
 
         autoTable(doc, {

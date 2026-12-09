@@ -282,6 +282,11 @@ const RemittanceApprovals: React.FC = () => {
                         }`}>
                         {rem.status === 'Approved' ? '✓ Approved' : rem.status === 'Rejected' ? '✕ Rejected' : '⌛ Pending'}
                       </span>
+                      {rem.has_cancelled_receipts && (
+                        <div className="mt-1 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-300 rounded px-2 py-0.5 inline-block">
+                          ⚠ ₹{Number(rem.cancelled_linked_amount || 0).toLocaleString()} Receipt Cancelled
+                        </div>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-center">
                       {rem.attachment_path ? (
@@ -433,6 +438,23 @@ const RemittanceApprovals: React.FC = () => {
                       </div>
                     )}
                   </div>
+
+                  {selectedItem.receipts && selectedItem.receipts.some((rc: any) => rc.status === 'I') && (
+                    <div className="p-3 bg-amber-50 border border-amber-300 rounded-lg text-xs space-y-1">
+                      <div className="font-extrabold text-amber-900">
+                        ⚠ Post-Remittance Cancelled Receipt(s) (Adjusted in Cash Ledger &amp; Hand Cash):
+                      </div>
+                      {selectedItem.receipts
+                        .filter((rc: any) => rc.status === 'I')
+                        .map((rc: any, i: number) => (
+                          <div key={i} className="text-amber-800 font-medium">
+                            • Receipt <strong>{rc.receipt_no}</strong> (₹{Number(rc.amount || 0).toLocaleString()})
+                            {rc.cancelled_at ? ` cancelled on ${rc.cancelled_at}` : ' cancelled'}
+                            {rc.cancel_reason ? ` — ${rc.cancel_reason}` : ''}
+                          </div>
+                        ))}
+                    </div>
+                  )}
                 </div>
               </div>
 

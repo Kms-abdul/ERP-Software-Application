@@ -5,6 +5,8 @@ import { saveAs } from "file-saver";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import { formatReportBranch, getReportHeaderBranch } from '../utils/branchHelper';
+import type { CanonicalReceiptResponse } from '../types/fee';
+import { formatCurrencyINR, getReceiptDisplayAmounts } from '../utils/feeCalculations';
 
 // Types 
 export interface Receipt {
@@ -31,6 +33,17 @@ export interface Receipt {
     created_time?: string;
     time?: string;
     transaction_id?: string;
+    consolidated_gross_amount?: number | null;
+    consolidated_concession?: number | null;
+    consolidated_net_payable?: number | null;
+    consolidated_due_amount?: number | null;
+    has_obligation_snapshot_conflict?: boolean;
+    obligation_conflict_reasons?: string[];
+    has_duplicate_installment_lines_in_receipt?: boolean;
+    previously_paid?: number | null;
+    cumulative_paid?: number | null;
+    prior_paid_estimation_method?: string;
+    external_transaction_reference?: string | null;
 }
 
 interface ReportProps {
@@ -402,8 +415,9 @@ const FullReceiptsTable: React.FC<{
                         </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
-                        {currentReceipts.map((r: any, idx: number) => {
+                        {currentReceipts.map((r: CanonicalReceiptResponse & Record<string, any>, idx: number) => {
                             const sNo = ((currentPage - 1) * rowsPerPage) + idx + 1;
+                            const disp = getReceiptDisplayAmounts(r);
                             return (
                                 <tr key={idx} className="hover:bg-gray-50 h-[45px]">
                                     <td className="px-3 py-2 text-gray-500 font-medium">{sNo}</td>
@@ -411,13 +425,20 @@ const FullReceiptsTable: React.FC<{
                                     <td className="px-3 py-2 text-blue-600">{r.admission_no}</td>
                                     <td className="px-3 py-2">{r.class} {r.section}</td>
                                     <td className="px-3 py-2 text-gray-600">{formatReportBranch(r.branch)}</td>
-                                    <td className="px-3 py-2">{r.receipt_no}</td>
+                                    <td className="px-3 py-2">
+                                        {r.receipt_no}
+                                        {disp.hasConflict && (
+                                            <span className="ml-1 inline-block rounded bg-amber-100 px-1 text-[10px] font-semibold text-amber-800" title="Conflicting obligation snapshots">
+                                                Conflict
+                                            </span>
+                                        )}
+                                    </td>
                                     {showAllColumns && <td className="px-3 py-2 max-w-[200px] truncate" title={r.fee_type_str}>{r.fee_type_str || '-'}</td>}
-                                    {showAllColumns && <td className="px-3 py-2 text-right">₹{(r.gross_amount || 0).toLocaleString()}</td>}
-                                    {showAllColumns && <td className="px-3 py-2 text-right">₹{(r.concession || 0).toLocaleString()}</td>}
-                                    {showAllColumns && <td className="px-3 py-2 text-right">₹{(r.net_payable || 0).toLocaleString()}</td>}
-                                    <td className="px-3 py-2 text-right font-bold text-gray-800">₹{(r.amount_paid || r.amount || 0).toLocaleString()}</td>
-                                    <td className="px-3 py-2 text-right text-red-500">₹{(r.due_amount || 0).toLocaleString()}</td>
+                                    {showAllColumns && <td className="px-3 py-2 text-right">{formatCurrencyINR(disp.gross, 'Conflict')}</td>}
+                                    {showAllColumns && <td className="px-3 py-2 text-right">{formatCurrencyINR(disp.concession, 'Conflict')}</td>}
+                                    {showAllColumns && <td className="px-3 py-2 text-right">{formatCurrencyINR(disp.netPayable, 'Conflict')}</td>}
+                                    <td className="px-3 py-2 text-right font-bold text-gray-800">{formatCurrencyINR(disp.paid)}</td>
+                                    <td className="px-3 py-2 text-right text-red-500">{formatCurrencyINR(disp.due, 'Conflict')}</td>
                                     <td className="px-3 py-2">{r.mode}</td>
                                     <td className="px-3 py-2 text-xs max-w-[150px]">
                                         {r.mode === 'Cheque' ? (
@@ -531,6 +552,7 @@ const downloadExcelReport = (
                         .filter((name: any) => Boolean(name && String(name).trim()))
                 ))
                 : [];
+            const disp = getReceiptDisplayAmounts(r);
             excelData.push({
                 "S.No": sno++,
                 "Student": r.student_name,
@@ -541,11 +563,11 @@ const downloadExcelReport = (
                 "ReceiptNo": r.receipt_no,
                 "FeeType": r.fee_type_str || '-',
                 "Installment": installmentsList.length > 0 ? installmentsList.join(', ') : '-',
-                "TotalAmount": r.gross_amount ?? r.amount ?? 0,
-                "Concession": r.concession ?? 0,
-                "Payable": r.net_payable ?? r.amount ?? 0,
-                "Paid": r.amount_paid ?? r.amount ?? 0,
-                "Due": r.due_amount ?? 0,
+                "TotalAmount": disp.gross ?? 'Conflict',
+                "Concession": disp.concession ?? 'Conflict',
+                "Payable": disp.netPayable ?? 'Conflict',
+                "Paid": disp.paid,
+                "Due": disp.due ?? 'Conflict',
                 "Mode": r.mode,
                 "Remarks": r.note || '-',
                 "TransactionID": transId,
@@ -1901,8 +1923,8 @@ export const DueReport: React.FC = () => {
         setFilteredData(res);
     }, [searchTerm, data, selectedClass, selectedSection]);
 
-    const totalDue = filteredData.reduce((sum, s) => sum + (s.due_amount || 0), 0);
-    const totalFee = filteredData.reduce((sum, s) => sum + (s.total_fee || 0), 0);
+    const totalDue = filteredData.reduce((sum, s) => sum + (s.calculated_due_amount ?? s.due_amount ?? 0), 0);
+    const totalFee = filteredData.reduce((sum, s) => sum + (s.gross_fee ?? s.total_fee ?? 0), 0);
 
     const downloadExcel = () => {
         if (!filteredData.length) return;
@@ -1913,9 +1935,11 @@ export const DueReport: React.FC = () => {
             Branch: formatReportBranch(s.branch),
             FatherName: s.father_name || s.father || s.parent_name || '-',
             FatherMobile: s.father_mobile,
-            TotalFee: s.total_fee,
-            PaidAmount: s.paid_amount || (s.total_fee - s.due_amount),
-            DueAmount: s.due_amount
+            TotalFee: s.gross_fee ?? s.total_fee ?? 0,
+            Concession: s.concession ?? 0,
+            NetPayable: s.net_payable ?? s.total_fee ?? 0,
+            PaidAmount: s.paid_amount ?? 0,
+            DueAmount: s.calculated_due_amount ?? s.due_amount ?? 0
         }));
 
         const worksheet = XLSX.utils.json_to_sheet(excelData);
@@ -1944,9 +1968,9 @@ export const DueReport: React.FC = () => {
             formatReportBranch(s.branch),
             s.father_name || s.father || s.parent_name || '-',
             s.father_mobile,
-            s.total_fee,
-            s.paid_amount || (s.total_fee - s.due_amount),
-            s.due_amount
+            s.gross_fee ?? s.total_fee ?? 0,
+            s.paid_amount ?? 0,
+            s.calculated_due_amount ?? s.due_amount ?? 0
         ]));
 
         autoTable(doc, {
@@ -2253,8 +2277,8 @@ export const LateFeeDueReport: React.FC = () => {
         setFilteredData(res);
     }, [searchTerm, data, selectedClass, selectedSection]);
 
-    const totalDue = filteredData.reduce((sum, s) => sum + (s.due_amount || 0), 0);
-    const totalFee = filteredData.reduce((sum, s) => sum + (s.total_fee || 0), 0);
+    const totalDue = filteredData.reduce((sum, s) => sum + (s.calculated_due_amount ?? s.due_amount ?? 0), 0);
+    const totalFee = filteredData.reduce((sum, s) => sum + (s.gross_fee ?? s.total_fee ?? 0), 0);
 
     const downloadExcel = () => {
         if (!filteredData.length) return;
@@ -2265,9 +2289,11 @@ export const LateFeeDueReport: React.FC = () => {
             Branch: formatReportBranch(s.branch),
             FatherName: s.father_name || s.father || s.parent_name || '-',
             FatherMobile: s.father_mobile,
-            TotalFee: s.total_fee,
-            PaidAmount: s.paid_amount || (s.total_fee - s.due_amount),
-            DueAmount: s.due_amount
+            TotalFee: s.gross_fee ?? s.total_fee ?? 0,
+            Concession: s.concession ?? 0,
+            NetPayable: s.net_payable ?? s.total_fee ?? 0,
+            PaidAmount: s.paid_amount ?? 0,
+            DueAmount: s.calculated_due_amount ?? s.due_amount ?? 0
         }));
 
         const worksheet = XLSX.utils.json_to_sheet(excelData);
@@ -2296,9 +2322,9 @@ export const LateFeeDueReport: React.FC = () => {
             formatReportBranch(s.branch),
             s.father_name || s.father || s.parent_name || '-',
             s.father_mobile,
-            s.total_fee,
-            s.paid_amount || (s.total_fee - s.due_amount),
-            s.due_amount
+            s.gross_fee ?? s.total_fee ?? 0,
+            s.paid_amount ?? 0,
+            s.calculated_due_amount ?? s.due_amount ?? 0
         ]));
 
         autoTable(doc, {
