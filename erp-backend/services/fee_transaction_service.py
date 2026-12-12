@@ -40,6 +40,7 @@ from models import (
     RemittanceReceipt,
     Student,
     StudentAcademicRecord,
+    StudentDocument,
     StudentFee,
     StudentFeeAdjustment,
     User,
@@ -2832,6 +2833,19 @@ def _concession_request_to_dict(
         "remaining_due": float(remaining_due),
         "after_approval_due": float(after_approval_due),
         "sf_status": fee.status if fee else "",
+        "student_document_id": getattr(cr, "student_document_id", None),
+        "document_type_name": (
+            getattr(cr, "document_type_name", None)
+            or (
+                cr.student_document.document_type.name
+                if getattr(cr, "student_document", None) and cr.student_document.document_type
+                else ""
+            )
+        ),
+        "document_file_name": (
+            getattr(cr, "document_file_name", None)
+            or (cr.student_document.file_name if getattr(cr, "student_document", None) else "")
+        ),
     }
 
 
@@ -2843,6 +2857,7 @@ def create_concession_requests_locked(
     academic_year: str,
     items: list[dict[str, Any]],
     remarks: str = "",
+    student_document_id: int | str | None = None,
 ) -> tuple[dict[str, Any], int]:
     """
     Allows Accountant / User / Admin / Director to raise concession requests for
@@ -2877,6 +2892,13 @@ def create_concession_requests_locked(
             )
         normalized_items.append((sf_id, amt))
 
+    parsed_doc_id: int | None = None
+    if student_document_id is not None and str(student_document_id).strip() != "":
+        try:
+            parsed_doc_id = int(student_document_id)
+        except (ValueError, TypeError) as exc:
+            raise FeeTransactionError("Invalid student_document_id.", 400, "INVALID_DOCUMENT_ID") from exc
+
     sorted_items = sorted(normalized_items, key=lambda x: x[0])
     actor_id, actor_snapshot = _snapshot_actor(current_user)
 
@@ -2901,6 +2923,24 @@ def create_concession_requests_locked(
 
         branch_id = SequenceService.resolve_branch_id(student.branch)
         target_sf_ids = [sf_id for sf_id, _ in sorted_items]
+
+        proof_doc: StudentDocument | None = None
+        proof_type_name: str | None = None
+        proof_file_name: str | None = None
+        if parsed_doc_id is not None:
+            proof_doc = db.session.get(StudentDocument, parsed_doc_id)
+            if not proof_doc or int(proof_doc.student_id) != int(student.student_id):
+                raise FeeTransactionError(
+                    "Proof document not found for the selected student.",
+                    400,
+                    "INVALID_STUDENT_DOCUMENT",
+                )
+            proof_type_name = (
+                proof_doc.document_type.name[:100]
+                if proof_doc.document_type and proof_doc.document_type.name
+                else None
+            )
+            proof_file_name = proof_doc.file_name[:255] if proof_doc.file_name else None
 
         locked_fees = (
             db.session.query(StudentFee)
@@ -2981,6 +3021,9 @@ def create_concession_requests_locked(
                 requested_by=actor.user_id,
                 requested_by_name=actor.username,
                 requested_at=now,
+                student_document_id=proof_doc.id if proof_doc else None,
+                document_type_name=proof_type_name,
+                document_file_name=proof_file_name,
             )
             db.session.add(cr)
             created.append((cr, sf))
@@ -3029,6 +3072,7 @@ def list_concession_requests(
         ConcessionRequest.query.options(
             selectinload(ConcessionRequest.student),
             selectinload(ConcessionRequest.student_fee).selectinload(StudentFee.fee_type),
+            selectinload(ConcessionRequest.student_document).selectinload(StudentDocument.document_type),
         )
         .join(Student, ConcessionRequest.student_id == Student.student_id)
     )

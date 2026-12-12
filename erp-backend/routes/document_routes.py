@@ -142,15 +142,10 @@ def upload_student_document(current_user):
         if 'file' not in request.files:
             return jsonify({'message': 'No file part in the request'}), 400
 
-        max_content_length = current_app.config.get('MAX_CONTENT_LENGTH')
+        max_doc_bytes = 1 * 1024 * 1024  # 1 MB limit for student documents
         content_length = request.content_length
-
-        if (
-            max_content_length is not None
-            and content_length is not None
-            and content_length > max_content_length
-        ):
-            return jsonify({'message': 'File too large. Maximum size is 16 MB.'}), 413
+        if content_length is not None and content_length > max_doc_bytes + 65536:
+            return jsonify({'message': 'File too large. Maximum size is 1 MB.'}), 413
 
         file = request.files['file']
         if file.filename == '':
@@ -158,6 +153,12 @@ def upload_student_document(current_user):
 
         if not allowed_file(file.filename):
             return jsonify({'message': 'File type not allowed. Allowed: PDF, PNG, JPG, JPEG, DOC, DOCX'}), 400
+
+        file.stream.seek(0, os.SEEK_END)
+        file_size_bytes = file.stream.tell()
+        file.stream.seek(0)
+        if file_size_bytes > max_doc_bytes:
+            return jsonify({'message': 'File too large. Maximum size is 1 MB.'}), 413
 
         student_id = request.form.get('student_id')
         document_type_id = request.form.get('document_type_id')
@@ -315,9 +316,10 @@ def download_document(current_user, doc_id):
         if not abs_path.startswith(media_base + os.sep) and abs_path != media_base:
             return jsonify({'message': 'Access denied.'}), 403
 
+        inline_preview = request.args.get('inline') == '1'
         return send_file(
             abs_path,
-            as_attachment=True,
+            as_attachment=not inline_preview,
             download_name=doc.file_name,
             mimetype=doc.mime_type
         )

@@ -39,6 +39,24 @@ interface ConcessionRequestRow {
     requested_at?: string | null;
     approved_by_name?: string;
     approved_at?: string | null;
+    student_document_id?: number | null;
+    document_type_name?: string;
+    document_file_name?: string;
+}
+
+interface DocumentTypeOption {
+    id: number;
+    code: string;
+    name: string;
+    is_active: boolean;
+}
+
+interface StudentDocumentOption {
+    id: number;
+    document_type_id: number;
+    document_type_name: string;
+    file_name: string;
+    uploaded_at?: string | null;
 }
 
 type FeeInstallment = InstallmentReadView;
@@ -63,6 +81,12 @@ const StudentConcession: React.FC = () => {
     const [selectedInstallmentIds, setSelectedInstallmentIds] = useState<number[]>([]);
     const [requestAmounts, setRequestAmounts] = useState<Record<number, string>>({});
     const [studentRequests, setStudentRequests] = useState<ConcessionRequestRow[]>([]);
+    const [documentTypes, setDocumentTypes] = useState<DocumentTypeOption[]>([]);
+    const [studentDocuments, setStudentDocuments] = useState<StudentDocumentOption[]>([]);
+    const [selectedDocumentTypeId, setSelectedDocumentTypeId] = useState<number | ''>('');
+    const [selectedDocumentId, setSelectedDocumentId] = useState<number | null>(null);
+    const [proofFile, setProofFile] = useState<File | null>(null);
+    const [replaceProof, setReplaceProof] = useState(false);
 
     const [loading, setLoading] = useState(false);
     const [message, setMessage] = useState('');
@@ -71,7 +95,18 @@ const StudentConcession: React.FC = () => {
     useEffect(() => {
         fetchClasses();
         fetchConcessions();
+        fetchDocumentTypes();
     }, []);
+
+    const fetchDocumentTypes = async () => {
+        try {
+            const res = await api.get('/documents/types');
+            const list: DocumentTypeOption[] = Array.isArray(res.data) ? res.data : [];
+            setDocumentTypes(list.filter((d) => d.is_active !== false));
+        } catch (error) {
+            console.error("Error fetching document types:", error);
+        }
+    };
 
     const fetchClasses = async () => {
         try {
@@ -150,17 +185,31 @@ const StudentConcession: React.FC = () => {
     const loadStudentFeeAndRequests = async (studentId: number) => {
         const reqSeq = ++loadSeqRef.current;
         try {
-            const [detailsRes, reqRes] = await Promise.all([
+            const [detailsRes, reqRes, docsRes] = await Promise.all([
                 api.get(`/fees/student-details/${studentId}`),
                 api.get('/concessions/requests', {
                     params: { student_id: studentId, status: 'All' },
                 }),
+                api.get(`/documents/student/${studentId}`),
             ]);
             if (activeStudentRef.current !== studentId || reqSeq !== loadSeqRef.current) {
                 return;
             }
             setInstallments(detailsRes.data.installments || []);
             setStudentRequests(reqRes.data.requests || []);
+            const docs: StudentDocumentOption[] = Array.isArray(docsRes.data) ? docsRes.data : [];
+            setStudentDocuments(docs);
+            setSelectedDocumentTypeId((prevTypeId) => {
+                const matchExisting = prevTypeId
+                    ? docs.find((d) => d.document_type_id === Number(prevTypeId))
+                    : docs[0];
+                if (matchExisting) {
+                    setSelectedDocumentId(matchExisting.id);
+                    return matchExisting.document_type_id;
+                }
+                setSelectedDocumentId(null);
+                return prevTypeId;
+            });
         } catch (error: any) {
             console.error("Error fetching student installments/requests:", error);
             if (activeStudentRef.current === studentId && reqSeq === loadSeqRef.current) {
@@ -175,12 +224,20 @@ const StudentConcession: React.FC = () => {
         if (!selectedStudentId) {
             setInstallments([]);
             setStudentRequests([]);
+            setStudentDocuments([]);
+            setSelectedDocumentId(null);
+            setProofFile(null);
+            setReplaceProof(false);
             setSelectedInstallmentIds([]);
             setRequestAmounts({});
             return;
         }
         setInstallments([]);
         setStudentRequests([]);
+        setStudentDocuments([]);
+        setSelectedDocumentId(null);
+        setProofFile(null);
+        setReplaceProof(false);
         setSelectedInstallmentIds([]);
         setRequestAmounts({});
         setIsErrorMessage(false);
@@ -287,6 +344,18 @@ const StudentConcession: React.FC = () => {
             items.push({ student_fee_id: sfId, requested_amount: amt.toFixed(2) });
         }
 
+        const existingDocForType = selectedDocumentTypeId
+            ? studentDocuments.find((d) => d.document_type_id === Number(selectedDocumentTypeId))
+            : null;
+        if (!selectedDocumentTypeId) {
+            alert("Please select a Proof Document Category.");
+            return;
+        }
+        if (!existingDocForType && !proofFile) {
+            alert("Please upload a proof document for the selected category before submitting.");
+            return;
+        }
+
         const totalRequested = items.reduce((s, x) => s + Number(x.requested_amount), 0);
         if (
             !window.confirm(
@@ -301,6 +370,18 @@ const StudentConcession: React.FC = () => {
         setMessage('');
         setIsErrorMessage(false);
         try {
+            let resolvedDocId: number | null = existingDocForType ? existingDocForType.id : selectedDocumentId;
+            if (proofFile) {
+                const formData = new FormData();
+                formData.append('student_id', String(submittedStudentId));
+                formData.append('document_type_id', String(selectedDocumentTypeId));
+                formData.append('file', proofFile);
+                const uploadRes = await api.post('/documents/upload', formData, {
+                    headers: { 'Content-Type': 'multipart/form-data' },
+                });
+                resolvedDocId = uploadRes.data?.document_id ?? null;
+            }
+
             const concession = concessions.find((c) => c.title === selectedConcessionTitle);
             const res = await api.post('/concessions/requests', {
                 student_id: submittedStudentId,
@@ -308,6 +389,7 @@ const StudentConcession: React.FC = () => {
                 academic_year: concession?.academic_year || localStorage.getItem('academicYear') || '',
                 remarks,
                 items,
+                student_document_id: resolvedDocId,
             });
 
             if (activeStudentRef.current === submittedStudentId) {
@@ -315,6 +397,8 @@ const StudentConcession: React.FC = () => {
                 setIsErrorMessage(false);
                 setSelectedInstallmentIds([]);
                 setRemarks('');
+                setProofFile(null);
+                setReplaceProof(false);
                 await loadStudentFeeAndRequests(submittedStudentId);
             }
         } catch (error: any) {
@@ -418,6 +502,88 @@ const StudentConcession: React.FC = () => {
                                 placeholder="Optional reason for concession approval (e.g. Parent hardship request)..."
                                 className="w-full border p-2 rounded text-sm focus:ring-violet-500 focus:border-violet-500"
                             />
+                        </div>
+
+                        <div className="border-t pt-3 space-y-2">
+                            <label className="block text-sm font-medium text-gray-700">
+                                Proof Document Category *
+                            </label>
+                            <select
+                                className="w-full border p-2 rounded text-sm focus:ring-violet-500 focus:border-violet-500"
+                                value={selectedDocumentTypeId}
+                                onChange={(e) => {
+                                    const dtId = e.target.value ? Number(e.target.value) : '';
+                                    setSelectedDocumentTypeId(dtId);
+                                    setProofFile(null);
+                                    setReplaceProof(false);
+                                    const existing = dtId
+                                        ? studentDocuments.find((d) => d.document_type_id === Number(dtId))
+                                        : undefined;
+                                    setSelectedDocumentId(existing ? existing.id : null);
+                                }}
+                            >
+                                <option value="">-- Select Document Category --</option>
+                                {documentTypes.map((dt) => (
+                                    <option key={dt.id} value={dt.id}>{dt.name}</option>
+                                ))}
+                            </select>
+
+                            {selectedStudentId && selectedDocumentTypeId !== '' && (() => {
+                                const existing = studentDocuments.find(
+                                    (d) => d.document_type_id === Number(selectedDocumentTypeId)
+                                );
+                                if (existing && !replaceProof) {
+                                    return (
+                                        <div className="rounded border border-green-200 bg-green-50 p-2.5 text-xs text-green-800 space-y-1">
+                                            <div className="font-semibold">
+                                                ✓ Reusing existing proof: {existing.file_name}
+                                            </div>
+                                            {existing.uploaded_at && (
+                                                <div className="text-green-700">Uploaded: {existing.uploaded_at}</div>
+                                            )}
+                                            <button
+                                                type="button"
+                                                onClick={() => setReplaceProof(true)}
+                                                className="text-violet-700 underline font-medium"
+                                            >
+                                                Upload a new file instead
+                                            </button>
+                                        </div>
+                                    );
+                                }
+                                return (
+                                    <div className="space-y-1">
+                                        <input
+                                            type="file"
+                                            accept=".pdf,.png,.jpg,.jpeg,.doc,.docx"
+                                            onChange={(e) => {
+                                                const f = e.target.files?.[0] || null;
+                                                if (f && f.size > 1024 * 1024) {
+                                                    alert('File too large. Maximum allowed size is 1 MB.');
+                                                    e.target.value = '';
+                                                    setProofFile(null);
+                                                    return;
+                                                }
+                                                setProofFile(f);
+                                            }}
+                                            className="w-full text-xs text-gray-600 file:mr-2 file:py-1.5 file:px-3 file:rounded file:border-0 file:text-xs file:font-semibold file:bg-violet-50 file:text-violet-700 hover:file:bg-violet-100"
+                                        />
+                                        <p className="text-[11px] text-gray-500">Allowed: PDF, PNG, JPG, DOC, DOCX (Max 1 MB)</p>
+                                        {existing && replaceProof && (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setReplaceProof(false);
+                                                    setProofFile(null);
+                                                }}
+                                                className="text-xs text-gray-500 underline"
+                                            >
+                                                Cancel replace (keep {existing.file_name})
+                                            </button>
+                                        )}
+                                    </div>
+                                );
+                            })()}
                         </div>
 
                         {selectedConcession && (

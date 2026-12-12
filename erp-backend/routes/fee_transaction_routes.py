@@ -1257,6 +1257,7 @@ def raise_concession_requests(current_user):
             academic_year=h_year,
             items=data.get("items", []),
             remarks=data.get("remarks", ""),
+            student_document_id=data.get("student_document_id"),
         )
         return jsonify(payload), status_code
     except FeeTransactionError as exc:

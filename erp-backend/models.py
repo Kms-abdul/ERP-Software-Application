@@ -1366,9 +1366,19 @@ class ConcessionRequest(db.Model, AuditMixin):
     approved_by_name = db.Column(db.String(100), nullable=True)
     approved_at = db.Column(db.DateTime, nullable=True)
 
+    student_document_id = db.Column(
+        db.Integer,
+        db.ForeignKey("student_documents.id"),
+        nullable=True,
+        index=True,
+    )
+    document_type_name = db.Column(db.String(100), nullable=True)
+    document_file_name = db.Column(db.String(255), nullable=True)
+
     student = db.relationship("Student", foreign_keys=[student_id])
     student_fee = db.relationship("StudentFee", foreign_keys=[student_fee_id])
     branch_obj = db.relationship("Branch", foreign_keys=[branch_id])
+    student_document = db.relationship("StudentDocument", foreign_keys=[student_document_id])
 
     __table_args__ = (
         db.CheckConstraint("requested_amount > 0", name="chk_cr_requested_positive"),

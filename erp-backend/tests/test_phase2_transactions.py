@@ -1762,6 +1762,126 @@ class Phase2TransactionsTestCase(unittest.TestCase):
         self.assertEqual(dry_bad["items"], [])
         self.assertEqual(dry_bad["orphan_payments"], [])
 
+    def test_concession_request_proof_document_reuse_and_validation(self):
+        """Verify student_document_id links across monthly requests and rejects cross-student docs."""
+        from models import DocumentType, StudentDocument
+
+        dt = DocumentType(id=1, code="CONC_PROOF", name="Income Certificate", is_active=True)
+        sf_june = StudentFee(
+            id=86,
+            student_id=101,
+            fee_type_id=1,
+            total_fee=Decimal("500.00"),
+            concession=Decimal("0.00"),
+            paid_amount=Decimal("0.00"),
+            due_amount=Decimal("500.00"),
+            status="Pending",
+            academic_year="2026-2027",
+            month="June Fee",
+            is_active=True,
+        )
+        sf_july = StudentFee(
+            id=87,
+            student_id=101,
+            fee_type_id=1,
+            total_fee=Decimal("500.00"),
+            concession=Decimal("0.00"),
+            paid_amount=Decimal("0.00"),
+            due_amount=Decimal("500.00"),
+            status="Pending",
+            academic_year="2026-2027",
+            month="July Fee",
+            is_active=True,
+        )
+        st102 = Student(
+            student_id=102,
+            admission_no="HTC2602",
+            first_name="Zaid",
+            last_name="Ali",
+            academic_year="2026-2027",
+            branch="MS HifzAcademy Tolichowki",
+            location="Hyderabad",
+            clazz="Hifz",
+            section="A",
+            status="Active",
+        )
+        doc101 = StudentDocument(
+            id=1,
+            student_id=101,
+            document_type_id=1,
+            file_name="income_cert_101.pdf",
+            file_path="Media/student_document/101/income_cert_101.pdf",
+            mime_type="application/pdf",
+        )
+        doc102 = StudentDocument(
+            id=2,
+            student_id=102,
+            document_type_id=1,
+            file_name="income_cert_102.pdf",
+            file_path="Media/student_document/102/income_cert_102.pdf",
+            mime_type="application/pdf",
+        )
+        db.session.add_all([dt, sf_june, sf_july, st102, doc101, doc102])
+        db.session.commit()
+
+        # Month 1 & Month 2 reuse the same student_document_id=1
+        for sf_id in (86, 87):
+            r = self.client.post(
+                "/api/concessions/requests",
+                json={
+                    "student_id": 101,
+                    "concession_title": "Orphan",
+                    "academic_year": "2026-2027",
+                    "student_document_id": 1,
+                    "items": [{"student_fee_id": sf_id, "requested_amount": "100.00"}],
+                },
+                headers=self._headers(self.cashier),
+            )
+            self.assertEqual(r.status_code, 201, r.get_json())
+
+        # Listing returns document metadata for approver
+        r_list = self.client.get(
+            "/api/concessions/requests?status=Pending",
+            headers=self._headers(self.admin_a),
+        )
+        self.assertEqual(r_list.status_code, 200, r_list.get_json())
+        reqs = [x for x in r_list.get_json()["requests"] if x["student_fee_id"] in (86, 87)]
+        self.assertEqual(len(reqs), 2)
+        for row in reqs:
+            self.assertEqual(row["student_document_id"], 1)
+            self.assertEqual(row["document_type_name"], "Income Certificate")
+            self.assertEqual(row["document_file_name"], "income_cert_101.pdf")
+
+        # Cross-student document must be rejected
+        r_bad_doc = self.client.post(
+            "/api/concessions/requests",
+            json={
+                "student_id": 101,
+                "concession_title": "Orphan",
+                "academic_year": "2026-2027",
+                "student_document_id": 2,
+                "items": [{"student_fee_id": 86, "requested_amount": "50.00"}],
+            },
+            headers=self._headers(self.cashier),
+        )
+        self.assertEqual(r_bad_doc.status_code, 400)
+        self.assertEqual(r_bad_doc.get_json().get("error_code"), "INVALID_STUDENT_DOCUMENT")
+
+        # Non-integer document ID must be rejected
+        r_nan = self.client.post(
+            "/api/concessions/requests",
+            json={
+                "student_id": 101,
+                "concession_title": "Orphan",
+                "academic_year": "2026-2027",
+                "student_document_id": "abc",
+                "items": [{"student_fee_id": 86, "requested_amount": "50.00"}],
+            },
+            headers=self._headers(self.cashier),
+        )
+        self.assertEqual(r_nan.status_code, 400)
+        self.assertEqual(r_nan.get_json().get("error_code"), "INVALID_DOCUMENT_ID")
+
 
 if __name__ == "__main__":
     unittest.main()

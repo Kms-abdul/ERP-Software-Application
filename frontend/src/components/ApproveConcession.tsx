@@ -29,6 +29,9 @@ interface ConcessionApprovalRow {
     remaining_due: number;
     after_approval_due: number;
     sf_status: string;
+    student_document_id?: number | null;
+    document_type_name?: string;
+    document_file_name?: string;
 }
 
 const ApproveConcession: React.FC = () => {
@@ -143,6 +146,19 @@ const ApproveConcession: React.FC = () => {
             setMessage(err.response?.data?.error || 'Failed to reject concession request.');
         } finally {
             setActionId((prev) => (prev === targetId ? null : prev));
+        }
+    };
+
+    const handleViewProof = async (docId: number) => {
+        try {
+            const res = await api.get(`/documents/download/${docId}?inline=1`, {
+                responseType: 'blob',
+            });
+            const blobUrl = URL.createObjectURL(res.data);
+            window.open(blobUrl, '_blank', 'noopener,noreferrer');
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+        } catch (err: any) {
+            alert(err.response?.data?.message || 'Could not load proof document.');
         }
     };
 
@@ -311,6 +327,16 @@ const ApproveConcession: React.FC = () => {
                                                         {row.remarks}
                                                     </div>
                                                 ) : null}
+                                                {row.student_document_id ? (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleViewProof(row.student_document_id!)}
+                                                        className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-violet-700 hover:text-violet-900 underline"
+                                                        title={row.document_file_name || 'View Proof Document'}
+                                                    >
+                                                        View Proof{row.document_type_name ? ` (${row.document_type_name})` : ''}
+                                                    </button>
+                                                ) : null}
                                             </td>
                                             <td className="px-3 py-2.5 text-center">
                                                 <span
@@ -383,6 +409,17 @@ const ApproveConcession: React.FC = () => {
                                 <strong>Paid:</strong> {formatCurrencyINR(approveTarget.paid_amount)} ·{' '}
                                 <strong>Due Now:</strong> {formatCurrencyINR(approveTarget.remaining_due)}
                             </div>
+                            {approveTarget.student_document_id && (
+                                <div className="pt-1">
+                                    <button
+                                        type="button"
+                                        onClick={() => handleViewProof(approveTarget.student_document_id!)}
+                                        className="text-xs font-semibold text-violet-700 hover:text-violet-900 underline"
+                                    >
+                                        View Proof Document ({approveTarget.document_type_name || approveTarget.document_file_name || 'Attachment'})
+                                    </button>
+                                </div>
+                            )}
                         </div>
                         <div>
                             <label className="block text-sm font-medium text-gray-700 mb-1">
@@ -441,6 +478,17 @@ const ApproveConcession: React.FC = () => {
                             <div><strong>Student:</strong> {rejectTarget.student_name} ({rejectTarget.admission_no})</div>
                             <div><strong>Installment:</strong> {rejectTarget.installment_title}</div>
                             <div><strong>Requested:</strong> {formatCurrencyINR(rejectTarget.requested_amount)} ({rejectTarget.concession_title})</div>
+                            {rejectTarget.student_document_id && (
+                                <div className="pt-1">
+                                    <button
+                                        type="button"
+                                        onClick={() => handleViewProof(rejectTarget.student_document_id!)}
+                                        className="text-xs font-semibold text-violet-700 hover:text-violet-900 underline"
+                                    >
+                                        View Proof Document ({rejectTarget.document_type_name || rejectTarget.document_file_name || 'Attachment'})
+                                    </button>
+                                </div>
+                            )}
                         </div>
                         <div>
                             <label className="block text-sm font-medium text-gray-700 mb-1">
