@@ -210,90 +210,102 @@ def delete_hifz_reward_rule(reward_id):
         db.session.rollback()
         logger.error(f"Error deleting Hifz reward settings: {str(e)}")
         return jsonify({"message": "Unable to delete reward settings"}), 500
+def _parse_and_compute_student_reward(data, require_student=True):
+    """Validate student reward payload and compute eligibility and reward amount."""
+    student_id = data.get("student_id")
+    para_number = data.get("para_number")
+    reward_rule_id = data.get("reward_rule_id")
+    no_of_days = data.get("no_of_days")
+    performance_type = data.get("performance_type")
+
+    required_fields = [para_number, reward_rule_id, no_of_days, performance_type]
+    if require_student:
+        required_fields.append(student_id)
+
+    if not all(required_fields):
+        return None, (jsonify({
+            "message": "Student, para, reward limit, days taken, and performance are required."
+        }), 400)
+
+    try:
+        if require_student:
+            student_id = int(student_id)
+        para_number = int(para_number)
+        reward_rule_id = int(reward_rule_id)
+        no_of_days = int(no_of_days)
+    except (TypeError, ValueError):
+        return None, (jsonify({
+            "message": "Student, para, reward limit, and days must be numbers."
+        }), 400)
+
+    if not 1 <= para_number <= 30 or no_of_days <= 0:
+        return None, (jsonify({
+            "message": "Para must be between 1 and 30 and days must be greater than zero."
+        }), 400)
+
+    if performance_type not in ("Excellent", "Very Good", "Good"):
+        return None, (jsonify({"message": "Invalid performance type."}), 400)
+
+    reward_rule = HifzReward.query.filter_by(
+        id=reward_rule_id,
+        para_number=para_number
+    ).first()
+    if not reward_rule:
+        return None, (jsonify({
+            "message": f"Reward settings are not available for Para {para_number}."
+        }), 404)
+
+    # Change <= to < here if exactly the limit should be ineligible.
+    is_eligible = no_of_days <= reward_rule.days_limit
+    amount_fields = {
+        "Excellent": reward_rule.excellent_amount,
+        "Very Good": reward_rule.very_good_amount,
+        "Good": reward_rule.good_amount,
+    }
+    reward_amount = amount_fields[performance_type] if is_eligible else Decimal("0.00")
+
+    return {
+        "student_id": student_id,
+        "para_number": para_number,
+        "reward_rule": reward_rule,
+        "no_of_days": no_of_days,
+        "performance_type": performance_type,
+        "is_eligible": is_eligible,
+        "reward_amount": reward_amount,
+    }, None
+
+
 @hifz_bp.route("/student-rewards", methods=["POST"])
 def create_student_hifz_reward():
     try:
         data = request.get_json(silent=True) or {}
+        parsed, error_response = _parse_and_compute_student_reward(data, require_student=True)
+        if error_response:
+            return error_response
 
-        student_id = data.get("student_id")
-        para_number = data.get("para_number")
-        reward_rule_id = data.get("reward_rule_id")
-        no_of_days = data.get("no_of_days")
-        performance_type = data.get("performance_type")
-
-        if not all([
-            student_id,
-            para_number,
-            reward_rule_id,
-            no_of_days,
-            performance_type
-        ]):
-            return jsonify({
-                "message": "Student, para, reward limit, days taken, and performance are required."
-            }), 400
-
-        try:
-            student_id = int(student_id)
-            para_number = int(para_number)
-            reward_rule_id = int(reward_rule_id)
-            no_of_days = int(no_of_days)
-        except ValueError:
-            return jsonify({
-                "message": "Student, para, reward limit, and days must be numbers."
-            }), 400
-
-        if not 1 <= para_number <= 30 or no_of_days <= 0:
-            return jsonify({
-                "message": "Para must be between 1 and 30 and days must be greater than zero."
-            }), 400
-
-        if performance_type not in ("Excellent", "Very Good", "Good"):
-            return jsonify({"message": "Invalid performance type."}), 400
-
-        student = Student.query.get(student_id)
+        student = Student.query.get(parsed["student_id"])
         if not student:
             return jsonify({"message": "Student not found."}), 404
 
-        reward_rule = HifzReward.query.filter_by(
-            id=reward_rule_id,
-            para_number=para_number
-        ).first()
-
-        if not reward_rule:
-            return jsonify({
-                "message": f"Reward settings are not available for Para {para_number}."
-            }), 404
-
         existing_reward = StudentHifzReward.query.filter_by(
-            student_id=student_id,
-            para_number=para_number
+            student_id=parsed["student_id"],
+            para_number=parsed["para_number"]
         ).first()
-
         if existing_reward:
             return jsonify({
                 "message": "This student already has a reward entry for this para."
             }), 409
 
-        # Change <= to < here if exactly the limit should be ineligible.
-        is_eligible = no_of_days <= reward_rule.days_limit
-
-        amount_fields = {
-            "Excellent": reward_rule.excellent_amount,
-            "Very Good": reward_rule.very_good_amount,
-            "Good": reward_rule.good_amount,
-        }
-
-        reward_amount = amount_fields[performance_type] if is_eligible else Decimal("0.00")
-
+        reward_rule = parsed["reward_rule"]
         reward = StudentHifzReward(
-            student_id=student_id,
+            student_id=parsed["student_id"],
             reward_rule_id=reward_rule.id,
-            para_number=para_number,
-            no_of_days=no_of_days,
-            performance_type=performance_type,
+            para_number=parsed["para_number"],
+            no_of_days=parsed["no_of_days"],
+            performance_type=parsed["performance_type"],
             days_limit_snapshot=reward_rule.days_limit,
-            is_eligible=is_eligible,
-            reward_amount=reward_amount,
+            is_eligible=parsed["is_eligible"],
+            reward_amount=parsed["reward_amount"],
             completed_date=date.today()
         )
 
@@ -303,12 +315,13 @@ def create_student_hifz_reward():
         return jsonify({
             "message": (
                 "Reward saved successfully."
-                if is_eligible
+                if parsed["is_eligible"]
                 else f"Saved as not eligible. Limit is {reward_rule.days_limit} days."
             ),
             "reward": {
                 "id": reward.id,
                 "student_id": reward.student_id,
+                "reward_rule_id": reward.reward_rule_id,
                 "para_number": reward.para_number,
                 "no_of_days": reward.no_of_days,
                 "performance_type": reward.performance_type,
@@ -322,6 +335,82 @@ def create_student_hifz_reward():
         db.session.rollback()
         logger.error(f"Error saving student Hifz reward: {str(e)}")
         return jsonify({"message": "Unable to save student reward."}), 500
+
+
+@hifz_bp.route("/student-rewards/<int:reward_id>", methods=["PUT"])
+def update_student_hifz_reward(reward_id):
+    try:
+        reward = StudentHifzReward.query.get(reward_id)
+        if not reward:
+            return jsonify({"message": "Student reward entry not found."}), 404
+
+        data = request.get_json(silent=True) or {}
+        parsed, error_response = _parse_and_compute_student_reward(data, require_student=False)
+        if error_response:
+            return error_response
+
+        duplicate_reward = StudentHifzReward.query.filter(
+            StudentHifzReward.student_id == reward.student_id,
+            StudentHifzReward.para_number == parsed["para_number"],
+            StudentHifzReward.id != reward_id,
+        ).first()
+        if duplicate_reward:
+            return jsonify({
+                "message": "This student already has a reward entry for this para."
+            }), 409
+
+        reward_rule = parsed["reward_rule"]
+        reward.reward_rule_id = reward_rule.id
+        reward.para_number = parsed["para_number"]
+        reward.no_of_days = parsed["no_of_days"]
+        reward.performance_type = parsed["performance_type"]
+        reward.days_limit_snapshot = reward_rule.days_limit
+        reward.is_eligible = parsed["is_eligible"]
+        reward.reward_amount = parsed["reward_amount"]
+
+        db.session.commit()
+
+        return jsonify({
+            "message": (
+                "Reward updated successfully."
+                if parsed["is_eligible"]
+                else f"Updated as not eligible. Limit is {reward_rule.days_limit} days."
+            ),
+            "reward": {
+                "id": reward.id,
+                "student_id": reward.student_id,
+                "reward_rule_id": reward.reward_rule_id,
+                "para_number": reward.para_number,
+                "no_of_days": reward.no_of_days,
+                "performance_type": reward.performance_type,
+                "days_limit": reward.days_limit_snapshot,
+                "is_eligible": reward.is_eligible,
+                "reward_amount": float(reward.reward_amount),
+            }
+        }), 200
+
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Error updating student Hifz reward: {str(e)}")
+        return jsonify({"message": "Unable to update student reward."}), 500
+
+
+@hifz_bp.route("/student-rewards/<int:reward_id>", methods=["DELETE"])
+def delete_student_hifz_reward(reward_id):
+    try:
+        reward = StudentHifzReward.query.get(reward_id)
+        if not reward:
+            return jsonify({"message": "Student reward entry not found."}), 404
+
+        db.session.delete(reward)
+        db.session.commit()
+
+        return jsonify({"message": "Student reward entry deleted successfully."}), 200
+
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Error deleting student Hifz reward: {str(e)}")
+        return jsonify({"message": "Unable to delete student reward."}), 500
 @hifz_bp.route("/student-rewards", methods=["GET"])
 def get_student_hifz_rewards():
     try:
@@ -343,6 +432,7 @@ def get_student_hifz_rewards():
             return {
                 "id": reward.id,
                 "student_id": reward.student_id,
+                "reward_rule_id": reward.reward_rule_id,
                 "student_name": (
                     f"{reward.student.first_name or ''} "
                     f"{reward.student.last_name or ''}"
@@ -439,6 +529,7 @@ def get_hifz_students():
         section = request.args.get('section')
         category = request.args.get('category')
         test_id = request.args.get('test_id')
+        search = (request.args.get('search') or '').strip()
 
         query = Student.query.filter_by(academic_year=academic_year, status="Active")
         if branch_values:
@@ -451,8 +542,29 @@ def get_hifz_students():
             # Map frontend dropdown to database string
             cat_str = "Hifz+Nazira" if category == "Hifz + Nazira" else category
             query = query.filter_by(AdmissionCategory=cat_str)
-            
+        if search:
+            from sqlalchemy import cast, func, or_
+            like_pattern = f"%{search}%"
+            full_name = func.trim(
+                func.concat(
+                    func.coalesce(Student.first_name, ""),
+                    " ",
+                    func.coalesce(Student.last_name, ""),
+                )
+            )
+            query = query.filter(
+                or_(
+                    Student.admission_no.ilike(like_pattern),
+                    Student.first_name.ilike(like_pattern),
+                    Student.last_name.ilike(like_pattern),
+                    full_name.ilike(like_pattern),
+                    cast(Student.Roll_Number, db.String(50)).ilike(like_pattern),
+                )
+            )
+
         students = query.all()
+        if not students:
+            return jsonify([]), 200
         student_ids = [s.student_id for s in students]
         # Batch fetch progress records
         if test_id:
