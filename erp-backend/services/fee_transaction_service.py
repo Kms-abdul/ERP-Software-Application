@@ -7,6 +7,7 @@ import time
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from flask import g, has_request_context, request
@@ -41,6 +42,7 @@ from models import (
     StudentAcademicRecord,
     StudentFee,
     StudentFeeAdjustment,
+    User,
 )
 from services.fee_calculation_service import (
     ZERO,
@@ -77,6 +79,31 @@ class FeeTransactionError(Exception):
         if self.details:
             payload.update(self.details)
         return payload
+
+
+def _snapshot_actor(current_user: Any) -> tuple[int | None, Any]:
+    """Capture actor ID and immutable attributes before entering retryable transactions."""
+    if current_user is None:
+        return None, None
+    actor_id = getattr(current_user, "user_id", None)
+    snapshot = SimpleNamespace(
+        user_id=actor_id,
+        username=getattr(current_user, "username", None),
+        role=getattr(current_user, "role", None),
+        branch=getattr(current_user, "branch", None),
+        branch_id=getattr(current_user, "branch_id", None),
+        is_active=getattr(current_user, "is_active", True),
+    )
+    return int(actor_id) if actor_id is not None else None, snapshot
+
+
+def _load_actor_for_tx(actor_id: int | None, actor_snapshot: Any) -> Any:
+    """Reload User inside the current session, falling back to the immutable snapshot."""
+    if actor_id is not None:
+        fresh = db.session.get(User, actor_id)
+        if fresh is not None:
+            return fresh
+    return actor_snapshot
 
 
 def _is_retryable_lock_error(exc: Exception) -> bool:
@@ -230,18 +257,26 @@ def compute_branch_fy_cash_summary_locked(
         func.lower(func.trim(FeePayment.payment_mode)) == "cash",
     )
 
-    prior_cash_q = db.session.query(func.coalesce(func.sum(FeePayment.amount_paid), 0)).filter(
-        cash_filter,
-        FeePayment.payment_date.isnot(None),
-        FeePayment.payment_date < fy_start,
+    prior_cash_q = (
+        db.session.query(func.coalesce(func.sum(FeePayment.amount_paid), 0))
+        .with_for_update(read=True)
+        .filter(
+            cash_filter,
+            FeePayment.payment_date.isnot(None),
+            FeePayment.payment_date < fy_start,
+        )
     )
     prior_cash = quantize_money(to_decimal(prior_cash_q.scalar()) or ZERO)
 
-    prior_remit_q = db.session.query(func.coalesce(func.sum(RemittanceMaster.deposit_amount), 0)).filter(
-        RemittanceMaster.branch_id == branch_obj.id,
-        RemittanceMaster.is_active == True,
-        RemittanceMaster.status.in_(["Pending", "Approved"]),
-        RemittanceMaster.business_date < fy_start,
+    prior_remit_q = (
+        db.session.query(func.coalesce(func.sum(RemittanceMaster.deposit_amount), 0))
+        .with_for_update(read=True)
+        .filter(
+            RemittanceMaster.branch_id == branch_obj.id,
+            RemittanceMaster.is_active == True,
+            RemittanceMaster.status.in_(["Pending", "Approved"]),
+            RemittanceMaster.business_date < fy_start,
+        )
     )
     prior_remit = quantize_money(to_decimal(prior_remit_q.scalar()) or ZERO)
 
@@ -261,18 +296,26 @@ def compute_branch_fy_cash_summary_locked(
             ),
         )
 
-    fy_cash_q = db.session.query(func.coalesce(func.sum(FeePayment.amount_paid), 0)).filter(
-        cash_filter,
-        fy_date_pred,
+    fy_cash_q = (
+        db.session.query(func.coalesce(func.sum(FeePayment.amount_paid), 0))
+        .with_for_update(read=True)
+        .filter(
+            cash_filter,
+            fy_date_pred,
+        )
     )
     fy_cash = quantize_money(to_decimal(fy_cash_q.scalar()) or ZERO)
 
-    fy_remit_q = db.session.query(func.coalesce(func.sum(RemittanceMaster.deposit_amount), 0)).filter(
-        RemittanceMaster.branch_id == branch_obj.id,
-        RemittanceMaster.is_active == True,
-        RemittanceMaster.status.in_(["Pending", "Approved"]),
-        RemittanceMaster.business_date >= fy_start,
-        RemittanceMaster.business_date <= fy_end,
+    fy_remit_q = (
+        db.session.query(func.coalesce(func.sum(RemittanceMaster.deposit_amount), 0))
+        .with_for_update(read=True)
+        .filter(
+            RemittanceMaster.branch_id == branch_obj.id,
+            RemittanceMaster.is_active == True,
+            RemittanceMaster.status.in_(["Pending", "Approved"]),
+            RemittanceMaster.business_date >= fy_start,
+            RemittanceMaster.business_date <= fy_end,
+        )
     )
     fy_remitted = quantize_money(to_decimal(fy_remit_q.scalar()) or ZERO)
 
@@ -506,6 +549,7 @@ def _recompute_student_fee_from_active_ledger(
     all_student_fees: list[StudentFee],
     *,
     has_branch_transfer_history: bool,
+    extra_paid_offset: Decimal = ZERO,
 ) -> dict[str, Decimal]:
     """
     Recomputes StudentFee operational balances (paid_amount, due_amount, status)
@@ -544,7 +588,7 @@ def _recompute_student_fee_from_active_ledger(
 
     adj_map = _approved_adjustments_by_sf([sf.id])
     approved_paid_adj, _ = adj_map.get(sf.id, (ZERO, ZERO))
-    total_paid = max(ZERO, quantize_money(paid_sum + approved_paid_adj))
+    total_paid = max(ZERO, quantize_money(paid_sum + approved_paid_adj + extra_paid_offset))
 
     gross = quantize_money(to_decimal(sf.total_fee) or ZERO)
     conc = max(ZERO, quantize_money(to_decimal(sf.concession) or ZERO))
@@ -582,7 +626,7 @@ def compute_payment_payload_hash(
     student_id: int,
     academic_year: str,
     payment_mode: str,
-    payment_date: date,
+    payment_date: date | None,
     note: str,
     external_transaction_reference: str,
     external_transaction_description: str,
@@ -595,7 +639,7 @@ def compute_payment_payload_hash(
         "student_id": int(student_id),
         "academic_year": str(academic_year),
         "payment_mode": str(payment_mode or "Cash").strip(),
-        "payment_date": payment_date.isoformat(),
+        "payment_date": payment_date.isoformat() if payment_date else "",
         "note": str(note or "").strip(),
         "external_transaction_reference": str(external_transaction_reference or "").strip(),
         "external_transaction_description": str(external_transaction_description or "").strip(),
@@ -663,6 +707,17 @@ def validate_payment_allocation(
         )
 
     new_net_payable = max(ZERO, quantize_money(gross_fee - total_concession))
+    if new_net_payable < cap_prior:
+        raise FeeTransactionError(
+            f"Concession reduces net payable ({new_net_payable:.2f}) below collected amount ({cap_prior:.2f}).",
+            status_code=409,
+            error_code="CANNOT_REDUCE_BELOW_COLLECTED",
+            details={
+                "student_fee_id": sf.id,
+                "collected_amount": float(cap_prior),
+                "requested_net_payable": float(new_net_payable),
+            },
+        )
     max_collectible = max(ZERO, quantize_money(new_net_payable - cap_prior))
     if amount > max_collectible:
         raise FeeTransactionError(
@@ -740,7 +795,9 @@ def create_payment(
     """
     raw_allocations = data.get("fee_allocations") or data.get("allocations") or []
     payment_mode = str(data.get("payment_mode") or "Cash").strip()
-    payment_date_str = data.get("payment_date") or date.today().strftime("%Y-%m-%d")
+    raw_payment_date = data.get("payment_date")
+    payment_date_provided = raw_payment_date is not None and str(raw_payment_date).strip() != ""
+    payment_date_str = raw_payment_date if payment_date_provided else date.today().strftime("%Y-%m-%d")
     note = str(data.get("note") or "")[:25]
     ext_ref, ext_desc = _extract_external_payment_fields(data)
     cheque_no = data.get("cheque_no")
@@ -792,7 +849,14 @@ def create_payment(
         sf_id_raw = raw.get("student_fee_id")
         if sf_id_raw is None:
             raise FeeTransactionError("Each allocation requires student_fee_id", 400, "INVALID_ALLOCATION")
-        sf_id = int(sf_id_raw)
+        try:
+            sf_id = int(sf_id_raw)
+        except (ValueError, TypeError) as exc:
+            raise FeeTransactionError(
+                f"Invalid student_fee_id {sf_id_raw!r} in allocation.",
+                400,
+                "INVALID_ALLOCATION",
+            ) from exc
         if sf_id in seen_sf_ids:
             raise FeeTransactionError(
                 f"Duplicate student_fee_id {sf_id} in single receipt allocation list.",
@@ -829,7 +893,7 @@ def create_payment(
         student_id=int(student_id),
         academic_year=academic_year,
         payment_mode=payment_mode,
-        payment_date=payment_date,
+        payment_date=(payment_date if payment_date_provided else None),
         note=note,
         external_transaction_reference=ext_ref,
         external_transaction_description=ext_desc,
@@ -840,8 +904,16 @@ def create_payment(
     )
 
     transaction_details = " / ".join(p for p in (ext_ref, ext_desc) if p)
+    if len(transaction_details) > 100:
+        raise FeeTransactionError(
+            "Combined transaction reference and description must not exceed 100 characters.",
+            400,
+            "TRANSACTION_DETAILS_TOO_LONG",
+        )
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
 
     def _tx() -> tuple[dict[str, Any], int]:
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
         # Rank 3: StudentAcademicRecord lock
         try:
             ensure_student_editable_locked(int(student_id), academic_year)
@@ -860,8 +932,8 @@ def create_payment(
         if not student:
             raise FeeTransactionError("Student not found", 404, "STUDENT_NOT_FOUND")
 
-        if not has_global_branch_access(current_user) and not user_can_access_branch(
-            current_user, student.branch
+        if not has_global_branch_access(actor) and not user_can_access_branch(
+            actor, student.branch
         ):
             raise FeeTransactionError(
                 "Unauthorized: Cannot accept fees for student from another branch",
@@ -992,7 +1064,7 @@ def create_payment(
             validated_plans.append((sf, computed))
 
         # Rank 9 (Leaf): generate atomic receipt number after all validation succeeds
-        receipt_no = SequenceService.generate_receipt_number(branch_id, ay_id, include_prefix=False)
+        receipt_no = SequenceService.generate_receipt_number(branch_id, ay_id)
 
         total_gross = quantize_money(sum((c["gross_fee"] for _, c in validated_plans), ZERO))
         total_txn_conc = quantize_money(sum((c["txn_concession"] for _, c in validated_plans), ZERO))
@@ -1020,8 +1092,8 @@ def create_payment(
             cheque_no=str(cheque_no).strip() if cheque_no else None,
             bank_name=str(bank_name).strip() if bank_name else None,
             cheque_date=cheque_date_val,
-            collected_by=current_user.user_id,
-            collected_by_name=current_user.username,
+            collected_by=actor.user_id,
+            collected_by_name=actor.username,
         )
         try:
             with db.session.begin_nested():
@@ -1102,8 +1174,8 @@ def create_payment(
                 cheque_no=str(cheque_no).strip() if cheque_no else None,
                 bank_name=str(bank_name).strip() if bank_name else None,
                 cheque_date=cheque_date_val,
-                collected_by=current_user.user_id,
-                collected_by_name=current_user.username,
+                collected_by=actor.user_id,
+                collected_by_name=actor.username,
                 status="A",
             )
             db.session.add(payment_entry)
@@ -1120,7 +1192,7 @@ def create_payment(
                     "due_amount": float(sf.due_amount),
                     "status": sf.status,
                 },
-                user_id=current_user.user_id,
+                user_id=actor.user_id,
             )
 
         db.session.flush()
@@ -1135,7 +1207,7 @@ def create_payment(
                 "allocation_count": header.allocation_count,
                 "total_amount_paid": float(header.total_amount_paid),
             },
-            user_id=current_user.user_id,
+            user_id=actor.user_id,
         )
         for p in created_payments:
             _record_audit_log_if_needed(
@@ -1149,7 +1221,7 @@ def create_payment(
                     "amount_paid": float(p.amount_paid),
                     "txn_concession_amount": float(p.txn_concession_amount),
                 },
-                user_id=current_user.user_id,
+                user_id=actor.user_id,
             )
 
         return (
@@ -1160,7 +1232,7 @@ def create_payment(
                 "lifecycle_status": header.lifecycle_status,
                 "allocation_count": header.allocation_count,
                 "total_paid": f"{total_paid:.2f}",
-                "collected_by_name": current_user.username,
+                "collected_by_name": actor.username,
                 "external_transaction_reference": ext_ref,
                 "transaction_detials": transaction_details,
                 "idempotent_replay": False,
@@ -1238,12 +1310,21 @@ def update_student_fee_locked(
             "INVALID_CONCESSION",
         )
 
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
+
     def _tx() -> dict[str, Any]:
-        sf_peek = StudentFee.query.get(int(fee_id))
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
+        sf_peek = db.session.get(StudentFee, int(fee_id))
         if not sf_peek or not sf_peek.is_active:
             raise FeeTransactionError("Fee record not found", 404, "STUDENT_FEE_NOT_FOUND")
+        if academic_year and sf_peek.academic_year and sf_peek.academic_year != academic_year:
+            raise FeeTransactionError(
+                "Fee record does not belong to the specified academic year.",
+                400,
+                "ACADEMIC_YEAR_MISMATCH",
+            )
 
-        target_year = academic_year or sf_peek.academic_year
+        target_year = sf_peek.academic_year or academic_year
         try:
             if target_year:
                 ensure_student_editable_locked(sf_peek.student_id, target_year)
@@ -1260,10 +1341,11 @@ def update_student_fee_locked(
         )
         if not student:
             raise FeeTransactionError("Student not found", 404, "STUDENT_NOT_FOUND")
-        _authorize_student_branch(current_user, student)
+        _authorize_student_branch(actor, student)
 
         sf = (
             db.session.query(StudentFee)
+            .populate_existing()
             .with_for_update()
             .filter(StudentFee.id == int(fee_id))
             .first()
@@ -1310,7 +1392,7 @@ def update_student_fee_locked(
                 "due_amount": float(sf.due_amount),
                 "status": sf.status,
             },
-            user_id=current_user.user_id,
+            user_id=actor.user_id,
         )
         return {"message": "Fee updated successfully"}
 
@@ -1330,7 +1412,10 @@ def assign_concession_locked(
 
     target_ids = sorted({int(fid) for fid in installments})
 
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
+
     def _tx() -> dict[str, Any]:
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
         try:
             ensure_student_editable_locked(int(student_id), academic_year)
         except StudentRecordLockedError as exc:
@@ -1346,7 +1431,7 @@ def assign_concession_locked(
         )
         if not student:
             raise FeeTransactionError("Student not found", 404, "STUDENT_NOT_FOUND")
-        _authorize_student_branch(current_user, student)
+        _authorize_student_branch(actor, student)
 
         rules_all = Concession.query.filter_by(
             title=concession_title,
@@ -1370,15 +1455,34 @@ def assign_concession_locked(
 
         locked_fees = (
             db.session.query(StudentFee)
+            .populate_existing()
             .with_for_update()
             .filter(
                 StudentFee.student_id == int(student_id),
+                StudentFee.academic_year == academic_year,
                 StudentFee.id.in_(target_ids),
                 StudentFee.is_active == True,
             )
             .order_by(StudentFee.id.asc())
             .all()
         )
+        found_ids = {sf.id for sf in locked_fees}
+        missing_ids = [fid for fid in target_ids if fid not in found_ids]
+        if missing_ids:
+            outside_scope = (
+                db.session.query(StudentFee.id)
+                .filter(
+                    StudentFee.id.in_(missing_ids),
+                    StudentFee.is_active == True,
+                )
+                .first()
+            )
+            if outside_scope is not None:
+                raise FeeTransactionError(
+                    "One or more fee installments do not belong to the specified student or academic year.",
+                    400,
+                    "ACADEMIC_YEAR_MISMATCH",
+                )
         updated_count = 0
         for sf in locked_fees:
             paid = quantize_money(to_decimal(sf.paid_amount) or ZERO)
@@ -1418,7 +1522,7 @@ def assign_concession_locked(
                     "due_amount": float(sf.due_amount),
                     "status": sf.status,
                 },
-                user_id=current_user.user_id,
+                user_id=actor.user_id,
             )
 
         return {"message": f"Concession assigned to {updated_count} installments", "updated_count": updated_count}
@@ -1441,9 +1545,12 @@ def add_student_fee_locked(
     if amt < ZERO:
         raise FeeTransactionError("Fee amount cannot be negative.", 400, "INVALID_FEE_AMOUNT")
 
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
+
     def _tx() -> dict[str, Any]:
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
         student, target_year = _lock_student_context(int(student_id), academic_year)
-        _authorize_student_branch(current_user, student)
+        _authorize_student_branch(actor, student)
         new_fee = StudentFee(
             student_id=int(student_id),
             fee_type_id=int(fee_type_id),
@@ -1463,7 +1570,7 @@ def add_student_fee_locked(
             action="CREATE",
             old_data=None,
             new_data={"student_id": int(student_id), "total_fee": float(amt), "month": month},
-            user_id=current_user.user_id,
+            user_id=actor.user_id,
         )
         return {"message": "Fee added successfully", "student_fee_id": new_fee.id}
 
@@ -1476,11 +1583,20 @@ def delete_student_fee_locked(
     fee_id: int,
     academic_year: str | None = None,
 ) -> dict[str, Any]:
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
+
     def _tx() -> dict[str, Any]:
-        sf_peek = StudentFee.query.get(int(fee_id))
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
+        sf_peek = db.session.get(StudentFee, int(fee_id))
         if not sf_peek:
             raise FeeTransactionError("Fee record not found", 404, "STUDENT_FEE_NOT_FOUND")
-        target_year = academic_year or sf_peek.academic_year
+        if academic_year and sf_peek.academic_year and sf_peek.academic_year != academic_year:
+            raise FeeTransactionError(
+                "Fee record does not belong to the specified academic year.",
+                400,
+                "ACADEMIC_YEAR_MISMATCH",
+            )
+        target_year = sf_peek.academic_year or academic_year
         try:
             if target_year:
                 ensure_student_editable_locked(sf_peek.student_id, target_year)
@@ -1497,10 +1613,11 @@ def delete_student_fee_locked(
         )
         if not student:
             raise FeeTransactionError("Student not found", 404, "STUDENT_NOT_FOUND")
-        _authorize_student_branch(current_user, student)
+        _authorize_student_branch(actor, student)
 
         sf = (
             db.session.query(StudentFee)
+            .populate_existing()
             .with_for_update()
             .filter(StudentFee.id == int(fee_id))
             .first()
@@ -1524,14 +1641,14 @@ def delete_student_fee_locked(
 
         sf.is_active = False
         sf.deleted_at = get_now()
-        sf.deleted_by = current_user.user_id
+        sf.deleted_by = actor.user_id
         _record_audit_log_if_needed(
             table_name="studentfees",
             record_id=sf.id,
             action="SOFT_DELETE",
             old_data={"is_active": True},
             new_data={"is_active": False},
-            user_id=current_user.user_id,
+            user_id=actor.user_id,
         )
         return {"message": "Fee deleted successfully"}
 
@@ -1548,8 +1665,10 @@ def assign_special_fee_locked(
         raise FeeTransactionError("Missing students or fee assignments", 400, "VALIDATION_ERROR")
 
     sorted_student_ids = sorted({int(sid) for sid in student_ids})
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
 
     def _tx() -> dict[str, Any]:
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
         students = (
             db.session.query(Student)
             .with_for_update()
@@ -1558,8 +1677,8 @@ def assign_special_fee_locked(
             .all()
         )
         student_map = {s.student_id: s for s in students}
-        if not has_global_branch_access(current_user):
-            if any(not user_can_access_branch(current_user, s.branch) for s in students):
+        if not has_global_branch_access(actor):
+            if any(not user_can_access_branch(actor, s.branch) for s in students):
                 raise FeeTransactionError("Unauthorized access to some students", 403, "UNAUTHORIZED")
 
         assigned_count = 0
@@ -1580,7 +1699,7 @@ def assign_special_fee_locked(
                     raise FeeTransactionError("Fee amount cannot be negative.", 400, "INVALID_FEE_AMOUNT")
                 try:
                     ensure_student_editable_locked(s_id, academic_year)
-                except Exception:
+                except (StudentRecordLockedError, ValueError):
                     skipped_count += 1
                     continue
 
@@ -1632,7 +1751,10 @@ def nullify_student_fees_locked(
     student_id: int,
     academic_year: str,
 ) -> dict[str, Any]:
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
+
     def _tx() -> dict[str, Any]:
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
         try:
             ensure_student_editable_locked(int(student_id), academic_year)
         except StudentRecordLockedError as exc:
@@ -1648,7 +1770,7 @@ def nullify_student_fees_locked(
         )
         if not student:
             raise FeeTransactionError("Student not found", 404, "STUDENT_NOT_FOUND")
-        _authorize_student_branch(current_user, student)
+        _authorize_student_branch(actor, student)
 
         unpaid_fees = (
             db.session.query(StudentFee)
@@ -1681,7 +1803,7 @@ def nullify_student_fees_locked(
                 continue
             sf.is_active = False
             sf.deleted_at = now
-            sf.deleted_by = current_user.user_id
+            sf.deleted_by = actor.user_id
             count += 1
         return {
             "message": f"Fee structure nullified successfully. {count} installment(s) zeroed out.",
@@ -1697,7 +1819,10 @@ def assign_standard_fees_locked(
     student_id: int,
     academic_year: str,
 ) -> dict[str, Any]:
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
+
     def _tx() -> dict[str, Any]:
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
         try:
             ensure_student_editable_locked(int(student_id), academic_year)
         except StudentRecordLockedError as exc:
@@ -1713,7 +1838,7 @@ def assign_standard_fees_locked(
         )
         if not student:
             raise FeeTransactionError("Student not found", 404, "STUDENT_NOT_FOUND")
-        _authorize_student_branch(current_user, student)
+        _authorize_student_branch(actor, student)
 
         # Lock existing StudentFee rows in ascending order before calling auto_enroll
         db.session.query(StudentFee).with_for_update().filter(
@@ -2065,17 +2190,8 @@ def _execute_atomic_cancellation_locked(
             student,
             all_student_fees,
             has_branch_transfer_history=has_branch_transfer,
+            extra_paid_offset=pre_cancel_offsets.get(sf_id, ZERO),
         )
-        legacy_offset = pre_cancel_offsets.get(sf_id, ZERO)
-        if legacy_offset != ZERO:
-            adjusted_paid = max(ZERO, quantize_money((to_decimal(sf.paid_amount) or ZERO) + legacy_offset))
-            gross = quantize_money(to_decimal(sf.total_fee) or ZERO)
-            conc = quantize_money(to_decimal(sf.concession) or ZERO)
-            net_p = max(ZERO, quantize_money(gross - conc))
-            new_due = max(ZERO, quantize_money(net_p - adjusted_paid))
-            sf.paid_amount = adjusted_paid
-            sf.due_amount = new_due
-            sf.status = "Paid" if new_due <= ZERO else ("Partial" if adjusted_paid > ZERO else "Pending")
         _record_audit_log_if_needed(
             table_name="studentfees",
             record_id=sf.id,
@@ -2133,6 +2249,51 @@ def _execute_atomic_cancellation_locked(
     }
 
 
+def _lock_scoped_receipt_payments(
+    *,
+    header: FeeReceiptTransaction | None,
+    receipt_no: str,
+    student: Student,
+    branch_obj: Branch,
+    scope_branch_str: str | None,
+    target_year: str | None,
+) -> list[FeePayment]:
+    """Lock the exact FeePayment lines for a tracked header or scoped legacy receipt."""
+    if header is not None:
+        return (
+            db.session.query(FeePayment)
+            .with_for_update()
+            .filter(FeePayment.receipt_transaction_id == header.id)
+            .order_by(FeePayment.id.asc())
+            .all()
+        )
+
+    branch_aliases = resolve_branch_aliases(branch_obj, scope_branch_str)
+    q = (
+        db.session.query(FeePayment)
+        .with_for_update()
+        .filter(
+            FeePayment.receipt_no == receipt_no,
+            FeePayment.student_id == student.student_id,
+            FeePayment.receipt_transaction_id.is_(None),
+        )
+    )
+    if branch_aliases:
+        q = q.filter(FeePayment.branch.in_(branch_aliases))
+    if target_year:
+        q = q.filter(FeePayment.academic_year == target_year)
+    else:
+        q = q.filter(FeePayment.academic_year.is_(None))
+    payments = q.order_by(FeePayment.id.asc()).all()
+    if len({p.academic_year for p in payments}) > 1 or len({_normalize_branch_label(p.branch) for p in payments}) > 1:
+        raise FeeTransactionError(
+            f"Ambiguous receipt scope: receipt no '{receipt_no}' exists across multiple branches or academic years.",
+            status_code=400,
+            error_code="AMBIGUOUS_RECEIPT_SCOPE",
+        )
+    return payments
+
+
 def cancel_receipt(
     *,
     current_user: Any,
@@ -2146,16 +2307,18 @@ def cancel_receipt(
     if not reason or not str(reason).strip():
         raise FeeTransactionError("Cancellation reason is required", 400, "CANCELLATION_REASON_REQUIRED")
     clean_reason = str(reason).strip()[:255]
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
 
     def _tx() -> dict[str, Any]:
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
         scope = _discover_receipt_scope(
             receipt_no=receipt_no,
             student_id=student_id,
             branch_hint=branch_hint,
             academic_year=academic_year,
         )
-        if not has_global_branch_access(current_user) and not user_can_access_branch(
-            current_user, scope["branch_str"]
+        if not has_global_branch_access(actor) and not user_can_access_branch(
+            actor, scope["branch_str"]
         ):
             raise FeeTransactionError("Unauthorized", 403, "UNAUTHORIZED")
 
@@ -2234,36 +2397,17 @@ def cancel_receipt(
         all_student_fees = sf_query.order_by(StudentFee.id.asc()).all()
 
         # Rank 7: FeePayment ASC FOR UPDATE
-        if header is not None:
-            payments = (
-                db.session.query(FeePayment)
-                .with_for_update()
-                .filter(
-                    or_(
-                        FeePayment.receipt_transaction_id == header.id,
-                        and_(
-                            FeePayment.receipt_no == receipt_no,
-                            FeePayment.student_id == student.student_id,
-                        ),
-                    )
-                )
-                .order_by(FeePayment.id.asc())
-                .all()
-            )
-        else:
-            payments = (
-                db.session.query(FeePayment)
-                .with_for_update()
-                .filter(
-                    FeePayment.receipt_no == receipt_no,
-                    FeePayment.student_id == student.student_id,
-                )
-                .order_by(FeePayment.id.asc())
-                .all()
-            )
+        payments = _lock_scoped_receipt_payments(
+            header=header,
+            receipt_no=receipt_no,
+            student=student,
+            branch_obj=branch_obj,
+            scope_branch_str=scope["branch_str"],
+            target_year=target_year,
+        )
 
         return _execute_atomic_cancellation_locked(
-            current_user=current_user,
+            current_user=actor,
             payments=payments,
             header=header,
             student=student,
@@ -2316,7 +2460,7 @@ def cancel_payment(
         reason=clean_reason,
         student_id=peek.student_id,
         branch_hint=peek.branch,
-        academic_year=academic_year or peek.academic_year,
+        academic_year=peek.academic_year or academic_year,
     )
 
 
@@ -2366,6 +2510,12 @@ def update_receipt_instrument_metadata(
         if (new_ext_ref or new_ext_desc)
         else ""
     )
+    if len(new_txn_combined) > 100:
+        raise FeeTransactionError(
+            "Combined transaction reference and description must not exceed 100 characters.",
+            400,
+            "TRANSACTION_DETAILS_TOO_LONG",
+        )
     new_cheque_no = str(data.get("cheque_no") or "").strip()
     new_bank_name = str(data.get("bank_name") or "").strip()
 
@@ -2384,15 +2534,18 @@ def update_receipt_instrument_metadata(
                 "EXTERNAL_TRANSACTION_REF_REQUIRED",
             )
 
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
+
     def _tx() -> dict[str, Any]:
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
         scope = _discover_receipt_scope(
             receipt_no=receipt_no,
             student_id=resolved_student_id,
             branch_hint=branch_hint,
             academic_year=academic_year,
         )
-        if not has_global_branch_access(current_user) and not user_can_access_branch(
-            current_user, scope["branch_str"]
+        if not has_global_branch_access(actor) and not user_can_access_branch(
+            actor, scope["branch_str"]
         ):
             raise FeeTransactionError("Unauthorized", 403, "UNAUTHORIZED")
 
@@ -2452,15 +2605,13 @@ def update_receipt_instrument_metadata(
                 .first()
             )
 
-        payments = (
-            db.session.query(FeePayment)
-            .with_for_update()
-            .filter(
-                FeePayment.receipt_no == receipt_no,
-                FeePayment.student_id == student.student_id,
-            )
-            .order_by(FeePayment.id.asc())
-            .all()
+        payments = _lock_scoped_receipt_payments(
+            header=header,
+            receipt_no=receipt_no,
+            student=student,
+            branch_obj=branch_obj,
+            scope_branch_str=scope["branch_str"],
+            target_year=target_year,
         )
         if not payments or all(p.status == "I" for p in payments):
             raise FeeTransactionError("Receipt is already cancelled or inactive", 409, "ALREADY_CANCELLED")
@@ -2543,7 +2694,7 @@ def update_receipt_instrument_metadata(
                     "bank_name": p.bank_name,
                     "cheque_date": p.cheque_date.isoformat() if p.cheque_date else None,
                 },
-                user_id=current_user.user_id,
+                user_id=actor.user_id,
             )
 
         if header is not None:
@@ -2590,7 +2741,7 @@ def update_receipt_instrument_metadata(
                     "bank_name": header.bank_name,
                     "cheque_date": header.cheque_date.isoformat() if header.cheque_date else None,
                 },
-                user_id=current_user.user_id,
+                user_id=actor.user_id,
             )
 
         return {
@@ -2727,8 +2878,10 @@ def create_concession_requests_locked(
         normalized_items.append((sf_id, amt))
 
     sorted_items = sorted(normalized_items, key=lambda x: x[0])
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
 
     def _tx() -> tuple[dict[str, Any], int]:
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
         try:
             ensure_student_editable_locked(int(student_id), academic_year)
         except StudentRecordLockedError as exc:
@@ -2744,7 +2897,7 @@ def create_concession_requests_locked(
         )
         if not student:
             raise FeeTransactionError("Student not found", 404, "STUDENT_NOT_FOUND")
-        _authorize_student_branch(current_user, student)
+        _authorize_student_branch(actor, student)
 
         branch_id = SequenceService.resolve_branch_id(student.branch)
         target_sf_ids = [sf_id for sf_id, _ in sorted_items]
@@ -2755,6 +2908,7 @@ def create_concession_requests_locked(
             .with_for_update()
             .filter(
                 StudentFee.student_id == student.student_id,
+                StudentFee.academic_year == academic_year,
                 StudentFee.id.in_(target_sf_ids),
                 StudentFee.is_active == True,
             )
@@ -2764,21 +2918,21 @@ def create_concession_requests_locked(
         sf_by_id = {sf.id: sf for sf in locked_fees}
 
         existing_pending_rows = (
-            db.session.query(
-                ConcessionRequest.student_fee_id,
-                func.coalesce(func.sum(ConcessionRequest.requested_amount), 0),
-            )
+            db.session.query(ConcessionRequest)
+            .with_for_update()
             .filter(
                 ConcessionRequest.student_fee_id.in_(target_sf_ids),
                 ConcessionRequest.status == "Pending",
             )
-            .group_by(ConcessionRequest.student_fee_id)
+            .order_by(ConcessionRequest.id.asc())
             .all()
         )
-        pending_by_sf = {
-            int(sf_id): quantize_money(to_decimal(tot) or ZERO)
-            for sf_id, tot in existing_pending_rows
-        }
+        pending_by_sf: dict[int, Decimal] = {}
+        for pending_cr in existing_pending_rows:
+            sid = int(pending_cr.student_fee_id)
+            pending_by_sf[sid] = quantize_money(
+                pending_by_sf.get(sid, ZERO) + (to_decimal(pending_cr.requested_amount) or ZERO)
+            )
 
         now = get_now()
         created: list[tuple[ConcessionRequest, StudentFee]] = []
@@ -2824,8 +2978,8 @@ def create_concession_requests_locked(
                 requested_amount=req_amt,
                 status="Pending",
                 remarks=clean_remarks,
-                requested_by=current_user.user_id,
-                requested_by_name=current_user.username,
+                requested_by=actor.user_id,
+                requested_by_name=actor.username,
                 requested_at=now,
             )
             db.session.add(cr)
@@ -2846,7 +3000,7 @@ def create_concession_requests_locked(
                     "requested_amount": float(cr.requested_amount),
                     "status": cr.status,
                 },
-                user_id=current_user.user_id,
+                user_id=actor.user_id,
             )
             out_items.append(_concession_request_to_dict(cr, student=student, sf=sf))
 
@@ -2885,22 +3039,38 @@ def list_concession_requests(
     if student_id is not None:
         q = q.filter(ConcessionRequest.student_id == int(student_id))
 
-    effective_branch = (
-        branch_hint if has_global_branch_access(current_user) else getattr(current_user, "branch", None)
-    )
-    if effective_branch and effective_branch not in (
-        "All",
-        "All Branches",
-        "AllBranches",
-        "All Locations",
-        "all",
-        "all branches",
-    ):
-        b_id = SequenceService.resolve_branch_id(effective_branch)
-        b_obj = Branch.query.get(b_id) if b_id else None
-        aliases = resolve_branch_aliases(b_obj, effective_branch)
-        if aliases:
-            q = q.filter(ConcessionRequest.branch.in_(aliases))
+    if has_global_branch_access(current_user):
+        effective_branch = branch_hint
+        if effective_branch and effective_branch not in (
+            "All",
+            "All Branches",
+            "AllBranches",
+            "All Locations",
+            "all",
+            "all branches",
+        ):
+            b_id = SequenceService.resolve_branch_id(effective_branch)
+            b_obj = db.session.get(Branch, b_id) if b_id else None
+            aliases = resolve_branch_aliases(b_obj, effective_branch)
+            if aliases:
+                q = q.filter(ConcessionRequest.branch.in_(aliases))
+    else:
+        user_branch = str(getattr(current_user, "branch", "") or "").strip()
+        if not user_branch or user_branch in (
+            "All",
+            "All Branches",
+            "AllBranches",
+            "All Locations",
+            "all",
+            "all branches",
+        ):
+            return []
+        b_id = SequenceService.resolve_branch_id(user_branch)
+        b_obj = db.session.get(Branch, b_id) if b_id else None
+        aliases = resolve_branch_aliases(b_obj, user_branch)
+        if not aliases:
+            return []
+        q = q.filter(ConcessionRequest.branch.in_(aliases))
 
     if search and str(search).strip():
         like = f"%{str(search).strip()}%"
@@ -2929,9 +3099,11 @@ def approve_concession_request_locked(
     approved concession to StudentFee under locks, and recalculates due_amount/status.
     """
     _require_admin_or_director(current_user, "approve concession requests")
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
 
     def _tx() -> dict[str, Any]:
-        cr_peek = ConcessionRequest.query.get(int(request_id))
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
+        cr_peek = db.session.get(ConcessionRequest, int(request_id))
         if not cr_peek:
             raise FeeTransactionError("Concession request not found.", 404, "CONCESSION_REQUEST_NOT_FOUND")
 
@@ -2951,11 +3123,12 @@ def approve_concession_request_locked(
         )
         if not student:
             raise FeeTransactionError("Student not found.", 404, "STUDENT_NOT_FOUND")
-        _authorize_student_branch(current_user, student)
+        _authorize_student_branch(actor, student)
 
         sf = (
             db.session.query(StudentFee)
             .options(selectinload(StudentFee.fee_type))
+            .populate_existing()
             .with_for_update()
             .filter_by(id=cr_peek.student_fee_id)
             .first()
@@ -2965,6 +3138,7 @@ def approve_concession_request_locked(
 
         cr = (
             db.session.query(ConcessionRequest)
+            .populate_existing()
             .with_for_update()
             .filter_by(id=int(request_id))
             .first()
@@ -3014,8 +3188,8 @@ def approve_concession_request_locked(
         now = get_now()
         cr.status = "Approved"
         cr.approved_amount = approve_amt
-        cr.approved_by = current_user.user_id
-        cr.approved_by_name = current_user.username
+        cr.approved_by = actor.user_id
+        cr.approved_by_name = actor.username
         cr.approved_at = now
         if remarks is not None and str(remarks).strip():
             cr.remarks = str(remarks).strip()[:500]
@@ -3034,7 +3208,7 @@ def approve_concession_request_locked(
                 "due_amount": float(sf.due_amount),
                 "status": sf.status,
             },
-            user_id=current_user.user_id,
+            user_id=actor.user_id,
         )
         _record_audit_log_if_needed(
             table_name="concession_requests",
@@ -3046,7 +3220,7 @@ def approve_concession_request_locked(
                 "approved_amount": float(cr.approved_amount),
                 "approved_by": cr.approved_by,
             },
-            user_id=current_user.user_id,
+            user_id=actor.user_id,
         )
 
         return {
@@ -3067,9 +3241,11 @@ def reject_concession_request_locked(
     clean_reason = str(rejection_reason or "").strip()
     if not clean_reason:
         raise FeeTransactionError("Rejection reason is required.", 400, "REJECTION_REASON_REQUIRED")
+    actor_id, actor_snapshot = _snapshot_actor(current_user)
 
     def _tx() -> dict[str, Any]:
-        cr_peek = ConcessionRequest.query.get(int(request_id))
+        actor = _load_actor_for_tx(actor_id, actor_snapshot)
+        cr_peek = db.session.get(ConcessionRequest, int(request_id))
         if not cr_peek:
             raise FeeTransactionError("Concession request not found.", 404, "CONCESSION_REQUEST_NOT_FOUND")
 
@@ -3081,11 +3257,12 @@ def reject_concession_request_locked(
         )
         if not student:
             raise FeeTransactionError("Student not found.", 404, "STUDENT_NOT_FOUND")
-        _authorize_student_branch(current_user, student)
+        _authorize_student_branch(actor, student)
 
         cr = (
             db.session.query(ConcessionRequest)
             .options(selectinload(ConcessionRequest.student_fee).selectinload(StudentFee.fee_type))
+            .populate_existing()
             .with_for_update()
             .filter_by(id=int(request_id))
             .first()
@@ -3099,8 +3276,8 @@ def reject_concession_request_locked(
 
         cr.status = "Rejected"
         cr.rejection_reason = clean_reason[:500]
-        cr.approved_by = current_user.user_id
-        cr.approved_by_name = current_user.username
+        cr.approved_by = actor.user_id
+        cr.approved_by_name = actor.username
         cr.approved_at = get_now()
 
         _record_audit_log_if_needed(
@@ -3113,7 +3290,7 @@ def reject_concession_request_locked(
                 "rejection_reason": cr.rejection_reason,
                 "approved_by": cr.approved_by,
             },
-            user_id=current_user.user_id,
+            user_id=actor.user_id,
         )
 
         return {

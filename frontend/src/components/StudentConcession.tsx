@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import api from '../api';
 import type { InstallmentReadView } from '../types/fee';
 import { formatCurrencyINR, getInstallmentView } from '../utils/feeCalculations';
@@ -144,7 +144,11 @@ const StudentConcession: React.FC = () => {
         fetchStudents();
     }, [selectedClass, selectedSection, searchTerm]);
 
+    const activeStudentRef = useRef<number | null>(null);
+    const loadSeqRef = useRef(0);
+
     const loadStudentFeeAndRequests = async (studentId: number) => {
+        const reqSeq = ++loadSeqRef.current;
         try {
             const [detailsRes, reqRes] = await Promise.all([
                 api.get(`/fees/student-details/${studentId}`),
@@ -152,14 +156,22 @@ const StudentConcession: React.FC = () => {
                     params: { student_id: studentId, status: 'All' },
                 }),
             ]);
+            if (activeStudentRef.current !== studentId || reqSeq !== loadSeqRef.current) {
+                return;
+            }
             setInstallments(detailsRes.data.installments || []);
             setStudentRequests(reqRes.data.requests || []);
-        } catch (error) {
+        } catch (error: any) {
             console.error("Error fetching student installments/requests:", error);
+            if (activeStudentRef.current === studentId && reqSeq === loadSeqRef.current) {
+                setIsErrorMessage(true);
+                setMessage(`Error loading student fee details: ${error.response?.data?.error || error.message}`);
+            }
         }
     };
 
     useEffect(() => {
+        activeStudentRef.current = selectedStudentId;
         if (!selectedStudentId) {
             setInstallments([]);
             setStudentRequests([]);
@@ -167,8 +179,11 @@ const StudentConcession: React.FC = () => {
             setRequestAmounts({});
             return;
         }
+        setInstallments([]);
+        setStudentRequests([]);
         setSelectedInstallmentIds([]);
         setRequestAmounts({});
+        setIsErrorMessage(false);
         setMessage('');
         loadStudentFeeAndRequests(selectedStudentId);
     }, [selectedStudentId]);
@@ -281,24 +296,27 @@ const StudentConcession: React.FC = () => {
             return;
         }
 
+        const submittedStudentId = selectedStudentId;
         setLoading(true);
         setMessage('');
         setIsErrorMessage(false);
         try {
             const concession = concessions.find((c) => c.title === selectedConcessionTitle);
             const res = await api.post('/concessions/requests', {
-                student_id: selectedStudentId,
+                student_id: submittedStudentId,
                 concession_title: selectedConcessionTitle,
                 academic_year: concession?.academic_year || localStorage.getItem('academicYear') || '',
                 remarks,
                 items,
             });
 
-            setMessage(res.data?.message || "Concession request submitted for Admin/Director approval!");
-            setIsErrorMessage(false);
-            setSelectedInstallmentIds([]);
-            setRemarks('');
-            await loadStudentFeeAndRequests(selectedStudentId);
+            if (activeStudentRef.current === submittedStudentId) {
+                setMessage(res.data?.message || "Concession request submitted for Admin/Director approval!");
+                setIsErrorMessage(false);
+                setSelectedInstallmentIds([]);
+                setRemarks('');
+                await loadStudentFeeAndRequests(submittedStudentId);
+            }
         } catch (error: any) {
             console.error("Error raising concession request:", error);
             setIsErrorMessage(true);

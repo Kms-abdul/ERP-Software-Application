@@ -93,10 +93,7 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
     today_date = get_today()
     today_str = today_date.strftime('%Y-%m-%d')
 
-    try:
-        has_reversals = inspect(db.engine).has_table("fee_payment_reversals")
-    except Exception:
-        has_reversals = False
+    has_reversals = inspect(db.engine).has_table("fee_payment_reversals")
 
     reversal_exists = (
         db.session.query(FeePaymentReversal.id)
@@ -212,10 +209,14 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
                 if p_str == today_str:
                     today_collection += Decimal(str(p.amount_paid or 0))
 
-        today_cancelled = sum(
-            Decimal(str(rv.reversed_amount_paid or 0))
-            for rv in all_cash_reversals
-            if rv.reversed_at and to_local_time(rv.reversed_at).date() == today_date
+        today_cancelled = (
+            sum(
+                Decimal(str(rv.reversed_amount_paid or 0))
+                for rv in all_cash_reversals
+                if rv.reversed_at and to_local_time(rv.reversed_at).date() == today_date
+            )
+            if start_date <= today_date <= end_date
+            else Decimal(0)
         )
 
         today_remitted = Decimal(0)
@@ -261,10 +262,14 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
             if p_date_str == today_str or p_date_str == '':
                 today_collection += amt
 
-        today_cancelled = sum(
-            Decimal(str(rv.reversed_amount_paid or 0))
-            for rv in all_cash_reversals
-            if rv.reversed_at and to_local_time(rv.reversed_at).date() == today_date
+        today_cancelled = (
+            sum(
+                Decimal(str(rv.reversed_amount_paid or 0))
+                for rv in all_cash_reversals
+                if rv.reversed_at and to_local_time(rv.reversed_at).date() == today_date
+            )
+            if start_date <= today_date <= end_date
+            else Decimal(0)
         )
 
         today_remitted = Decimal(0)
@@ -624,21 +629,18 @@ def list_remittances(current_user):
         remittances = query.order_by(RemittanceMaster.business_date.desc(), RemittanceMaster.id.desc()).all()
 
         reversals_by_pid = {}
-        try:
-            if inspect(db.engine).has_table("fee_payment_reversals"):
-                linked_pids = [
-                    rc.fee_receipt_id
-                    for r in remittances
-                    for rc in r.receipts
-                    if rc.fee_receipt_id
-                ]
-                if linked_pids:
-                    for rv in FeePaymentReversal.query.filter(
-                        FeePaymentReversal.original_payment_id.in_(linked_pids)
-                    ).all():
-                        reversals_by_pid[rv.original_payment_id] = rv
-        except Exception:
-            reversals_by_pid = {}
+        if inspect(db.engine).has_table("fee_payment_reversals"):
+            linked_pids = [
+                rc.fee_receipt_id
+                for r in remittances
+                for rc in r.receipts
+                if rc.fee_receipt_id
+            ]
+            if linked_pids:
+                for rv in FeePaymentReversal.query.filter(
+                    FeePaymentReversal.original_payment_id.in_(linked_pids)
+                ).all():
+                    reversals_by_pid[rv.original_payment_id] = rv
         
         result = []
         for r in remittances:
@@ -711,22 +713,28 @@ def update_remittance_status(current_user, remittance_id):
     try:
         from services.fee_transaction_service import FeeTransactionError, run_in_locked_transaction
 
+        if getattr(current_user, "role", None) not in ("Admin", "Director"):
+            return jsonify({"error": "Unauthorized: only Admin or Director can approve or reject remittances."}), 403
+
         data = request.json or {}
         new_status = data.get('status')
         if new_status not in ('Approved', 'Rejected'):
             return jsonify({"error": "Status must be Approved or Rejected"}), 400
 
+        actor_id = getattr(current_user, "user_id", None)
+
         def _tx():
-            remit_peek = RemittanceMaster.query.get(remittance_id)
+            remit_peek = db.session.get(RemittanceMaster, remittance_id)
             if not remit_peek or not remit_peek.is_active:
                 raise FeeTransactionError("Remittance record not found", 404, "REMITTANCE_NOT_FOUND")
 
             # Rank 1: Branch FOR UPDATE
             db.session.query(Branch).with_for_update().filter_by(id=remit_peek.branch_id).first()
 
-            # Rank 2: RemittanceMaster FOR UPDATE
+            # Rank 2: RemittanceMaster FOR UPDATE (populate_existing refreshes status from DB)
             remittance = (
                 db.session.query(RemittanceMaster)
+                .populate_existing()
                 .with_for_update()
                 .filter_by(id=remittance_id)
                 .first()
@@ -734,19 +742,25 @@ def update_remittance_status(current_user, remittance_id):
             if not remittance or not remittance.is_active:
                 raise FeeTransactionError("Remittance record not found", 404, "REMITTANCE_NOT_FOUND")
 
-            if remittance.status != 'Pending' and new_status == remittance.status:
-                return {
-                    "message": f"Remittance is already {remittance.status}",
-                    "id": remittance.id,
-                    "status": remittance.status,
-                }
+            if remittance.status != 'Pending':
+                if new_status == remittance.status:
+                    return {
+                        "message": f"Remittance is already {remittance.status}",
+                        "id": remittance.id,
+                        "status": remittance.status,
+                    }
+                raise FeeTransactionError(
+                    f"Remittance is already {remittance.status} and cannot be changed to {new_status}.",
+                    status_code=409,
+                    error_code="REMITTANCE_ALREADY_FINALIZED",
+                )
 
             remittance.status = new_status
             if 'remarks' in data and data['remarks']:
                 remittance.remarks = data['remarks']
-            remittance.approved_by = current_user.user_id
+            remittance.approved_by = actor_id
             remittance.approved_at = get_now()
-            remittance.updated_by = current_user.user_id
+            remittance.updated_by = actor_id
 
             return {
                 "message": f"Remittance {remittance.remittance_no} marked as {new_status} successfully.",

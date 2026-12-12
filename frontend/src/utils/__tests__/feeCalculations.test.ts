@@ -171,4 +171,50 @@ assert.equal(
   4670
 );
 
+// #14: Missing net_payable returns null for totalNetPayable instead of partial sum
+const partialSummary = summarizeStudentInstallments([
+  { gross_fee: 300, concession: 0, net_payable: 300, paidAmount: 0, calculated_due_amount: 300 } as any,
+  { gross_fee: 200, concession: 0, paidAmount: 0, calculated_due_amount: 200 } as any,
+]);
+assert.equal(partialSummary.totalNetPayable, null);
+
+// #15, #17, #19: Exact ROUND_HALF_UP, merge-before-round, and malformed concession rejection
+const halfUp = normalizePaymentAllocations([{ student_fee_id: 1, amount: '1.005', concession_amount: '' }]);
+assert.deepEqual(halfUp, [{ student_fee_id: 1, amount: '1.01', concession_amount: '0.00' }]);
+
+const merged = normalizePaymentAllocations([
+  { student_fee_id: 2, amount: '0.125', concession_amount: '0.125' },
+  { student_fee_id: 2, amount: '0.125', concession_amount: '0.125' },
+]);
+assert.deepEqual(merged, [{ student_fee_id: 2, amount: '0.25', concession_amount: '0.25' }]);
+
+assert.throws(() =>
+  normalizePaymentAllocations([{ student_fee_id: 1, amount: '500.00', concession_amount: 'abc' }])
+);
+
+// #16: buildReceiptDataFromApi reads amount_paid and line_items aliases
+const modalAlias = buildReceiptDataFromApi(
+  {
+    receiptNo: 'R-ALIAS',
+    amount_paid: 500,
+    line_items: [{ amount_paid: 500, gross_amount: 500, concession_amount: 0, due_amount: 0 }],
+  } as any,
+  [{ title: 'Tuition Fee', payable: 500 }],
+  'R-ALIAS'
+);
+assert.equal(modalAlias.paid, 500);
+
+// #18: Pending badge uses canonical view.balanceStatus when stored status is stale 'Paid'
+const pendingBadge = getInstallmentBadge({
+  gross_fee: 100,
+  concession: 0,
+  paidAmount: 0,
+  calculated_due_amount: 100,
+  status: 'Paid',
+  balance_status: 'Pending',
+  is_settled: false,
+  is_paid_in_cash: false,
+} as any);
+assert.deepEqual(pendingBadge, { label: 'Pending', tone: 'pending' });
+
 console.log('ALL GATE 2A FRONTEND CONTRACT TESTS PASSED');

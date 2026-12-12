@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import api from '../api';
 import { formatCurrencyINR } from '../utils/feeCalculations';
 
@@ -47,8 +47,10 @@ const ApproveConcession: React.FC = () => {
 
     const [rejectTarget, setRejectTarget] = useState<ConcessionApprovalRow | null>(null);
     const [rejectReason, setRejectReason] = useState('');
+    const fetchSeqRef = useRef(0);
 
     const fetchRequests = async () => {
+        const reqSeq = ++fetchSeqRef.current;
         setLoading(true);
         try {
             const globalBranch = localStorage.getItem('currentBranch') || 'All';
@@ -61,12 +63,16 @@ const ApproveConcession: React.FC = () => {
                     search: searchTerm.trim() || undefined,
                 },
             });
+            if (reqSeq !== fetchSeqRef.current) return;
             setRequests(res.data?.requests || []);
         } catch (err: any) {
+            if (reqSeq !== fetchSeqRef.current) return;
             setIsError(true);
             setMessage(err.response?.data?.error || 'Failed to load concession requests.');
         } finally {
-            setLoading(false);
+            if (reqSeq === fetchSeqRef.current) {
+                setLoading(false);
+            }
         }
     };
 
@@ -89,22 +95,23 @@ const ApproveConcession: React.FC = () => {
             alert('Please enter a valid positive approved concession amount.');
             return;
         }
-        setActionId(approveTarget.id);
+        const targetId = approveTarget.id;
+        setActionId(targetId);
         setMessage('');
         setIsError(false);
         try {
-            const res = await api.post(`/concessions/requests/${approveTarget.id}/approve`, {
+            const res = await api.post(`/concessions/requests/${targetId}/approve`, {
                 approved_amount: amt.toFixed(2),
                 remarks: approveRemarks.trim() || undefined,
             });
             setMessage(res.data?.message || 'Concession request approved.');
-            setApproveTarget(null);
+            setApproveTarget((prev) => (prev?.id === targetId ? null : prev));
             await fetchRequests();
         } catch (err: any) {
             setIsError(true);
             setMessage(err.response?.data?.error || 'Failed to approve concession request.');
         } finally {
-            setActionId(null);
+            setActionId((prev) => (prev === targetId ? null : prev));
         }
     };
 
@@ -114,22 +121,28 @@ const ApproveConcession: React.FC = () => {
             alert('Please enter a rejection reason.');
             return;
         }
-        setActionId(rejectTarget.id);
+        const targetId = rejectTarget.id;
+        setActionId(targetId);
         setMessage('');
         setIsError(false);
         try {
-            const res = await api.post(`/concessions/requests/${rejectTarget.id}/reject`, {
+            const res = await api.post(`/concessions/requests/${targetId}/reject`, {
                 rejection_reason: rejectReason.trim(),
             });
             setMessage(res.data?.message || 'Concession request rejected.');
-            setRejectTarget(null);
-            setRejectReason('');
+            setRejectTarget((prev) => {
+                if (prev?.id === targetId) {
+                    setRejectReason('');
+                    return null;
+                }
+                return prev;
+            });
             await fetchRequests();
         } catch (err: any) {
             setIsError(true);
             setMessage(err.response?.data?.error || 'Failed to reject concession request.');
         } finally {
-            setActionId(null);
+            setActionId((prev) => (prev === targetId ? null : prev));
         }
     };
 

@@ -1,5 +1,6 @@
 import traceback
 from flask import Blueprint, jsonify, request
+from sqlalchemy.orm import selectinload
 from extensions import db, get_now, get_today, to_local_time
 from models import Student, StudentFee, FeePayment, Branch, FeeInstallment, Concession, ConcessionRequest, ClassFeeStructure, StudentAcademicRecord, FeeType, ParameterTable
 from helpers import token_required, require_academic_year, normalize_fee_title, assign_fee_to_student, require_editable_student, ensure_student_editable, has_global_branch_access, user_can_access_branch
@@ -443,7 +444,7 @@ def get_student_payment_history(current_user, student_id):
         h_year = request.headers.get("X-Academic-Year")
         show_cancelled = request.args.get("show_cancelled", "false").lower() == "true"
         
-        query = FeePayment.query.filter_by(student_id=student_id)
+        query = FeePayment.query.options(selectinload(FeePayment.receipt_transaction)).filter_by(student_id=student_id)
 
         if not show_cancelled:
             query = query.filter(FeePayment.status == 'A')
@@ -468,10 +469,28 @@ def get_student_payment_history(current_user, student_id):
         output = []
         for p in payments:
             p_gross = quantize_money(to_decimal(p.gross_amount) or ZERO)
-            p_conc = quantize_money(to_decimal(p.concession_amount) or ZERO)
-            calc_net = quantize_money(p_gross - p_conc)
+            if getattr(p, "concession_origin_status", None) == "EXPLICIT_TXN":
+                p_pre_conc = quantize_money(to_decimal(p.pre_applied_concession_snapshot) or ZERO)
+                p_txn_conc = quantize_money(
+                    to_decimal(
+                        p.txn_concession_amount
+                        if getattr(p, "txn_concession_amount", None) is not None
+                        else p.concession_amount
+                    )
+                    or ZERO
+                )
+                calc_net = quantize_money(p_gross - p_pre_conc - p_txn_conc)
+            else:
+                p_conc = quantize_money(to_decimal(p.concession_amount) or ZERO)
+                calc_net = quantize_money(p_gross - p_conc)
             p_net = quantize_money(to_decimal(p.net_payable) or ZERO) if p.net_payable is not None else calc_net
             mismatch = p.net_payable is not None and abs(p_net - calc_net) > Decimal("0.01")
+            hdr = getattr(p, "receipt_transaction", None)
+            ext_ref = (
+                (hdr.external_transaction_reference or "")
+                if hdr is not None
+                else (p.TransactionDetails or "")
+            )
             output.append({
                 "payment_id": p.id,
                 "receipt_no": p.receipt_no,
@@ -501,7 +520,7 @@ def get_student_payment_history(current_user, student_id):
                 "fee_type": p.fee_type,
                 "installment": p.installment_name,
                 "mode": p.payment_mode,
-                "external_transaction_reference": p.TransactionDetails or "",
+                "external_transaction_reference": ext_ref,
                 "collected_by": p.collected_by_name,
                 "status": p.status,
                 "cancel_reason": p.cancel_reason
@@ -1051,12 +1070,16 @@ def get_student_receipts(current_user, student_id):
 def update_receipt_details(current_user, receipt_no):
     """Update instrument metadata of a receipt atomically under remittance & cash locks."""
     data = request.json or {}
-    target_student_id = data.get("student_id") or request.args.get("student_id")
-    if target_student_id is not None:
+    raw_student_id = data.get("student_id")
+    if raw_student_id is None:
+        raw_student_id = request.args.get("student_id")
+    if raw_student_id is not None and str(raw_student_id).strip() != "":
         try:
-            target_student_id = int(target_student_id)
+            target_student_id = int(raw_student_id)
         except (ValueError, TypeError):
-            target_student_id = None
+            return jsonify({"error": "Invalid student_id"}), 400
+    else:
+        target_student_id = None
 
     target_adm_no = data.get("admission_no") or request.args.get("admission_no")
     target_year = data.get("academic_year") or request.args.get("academic_year") or request.headers.get("X-Academic-Year")
@@ -1090,14 +1113,26 @@ def get_reconciliation_adjustments(current_user):
     """List Gate 2D maker-checker reconciliation adjustment records."""
     from services.fee_reconciliation_service import list_student_fee_adjustments
 
-    sf_id = request.args.get("student_fee_id")
-    student_id = request.args.get("student_id")
+    sf_id_raw = request.args.get("student_fee_id")
+    student_id_raw = request.args.get("student_id")
     status = request.args.get("approval_status")
+    sf_id = None
+    if sf_id_raw is not None and str(sf_id_raw).strip() != "":
+        try:
+            sf_id = int(sf_id_raw)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid student_fee_id"}), 400
+    student_id = None
+    if student_id_raw is not None and str(student_id_raw).strip() != "":
+        try:
+            student_id = int(student_id_raw)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid student_id"}), 400
     try:
         items = list_student_fee_adjustments(
             current_user=current_user,
-            student_fee_id=int(sf_id) if sf_id else None,
-            student_id=int(student_id) if student_id else None,
+            student_fee_id=sf_id,
+            student_id=student_id,
             approval_status=status,
         )
         return jsonify({"adjustments": items}), 200

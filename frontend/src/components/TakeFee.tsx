@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import api from '../api';
 import { TrashIcon, PrinterIcon } from './icons';
 import FeeReceipt from './FeeReceipt';
@@ -328,12 +328,22 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
         }
     };
 
+    const printSeqRef = useRef(0);
+    const preserveNoticeOnInstallmentsRef = useRef(false);
+
+    const closeHistoryModal = () => {
+        printSeqRef.current += 1;
+        setShowHistory(false);
+    };
+
     const handlePrintHistoryReceipt = async (receiptNo: string) => {
+        const reqSeq = ++printSeqRef.current;
         try {
             const params: Record<string, any> = {};
             if (selectedStudent?.branch) params.branch = selectedStudent.branch;
             if (selectedStudent?.student_id) params.student_id = selectedStudent.student_id;
             const res = await api.get(`/reports/fees/receipt/${receiptNo}`, { params });
+            if (reqSeq !== printSeqRef.current) return;
             const payments = res.data.items || [];
             if (payments.length === 0) return;
 
@@ -359,6 +369,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
             setShowReceipt(true);
             setShowHistory(false);
         } catch (err) {
+            if (reqSeq !== printSeqRef.current) return;
             console.error('Error loading canonical history receipt:', err);
             const payments = paymentHistory.filter(p => p.receipt_no === receiptNo);
             if (payments.length === 0) return;
@@ -570,9 +581,15 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
     }, [selectedStudent]);
 
     useEffect(() => {
-        setReconciliationBlockMessage('');
+        if (preserveNoticeOnInstallmentsRef.current) {
+            preserveNoticeOnInstallmentsRef.current = false;
+        } else {
+            setReconciliationBlockMessage('');
+        }
         setSummary(summarizeStudentInstallments(installments));
     }, [installments]);
+
+    const toPaise = (n: number) => Math.round((Number.isFinite(n) ? n : 0) * 100);
 
     const isInstallmentFullyCovered = (
         inst: FeeInstallment,
@@ -585,7 +602,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
         if (!selIds.includes(inst.sr)) return false;
         const conc = concMap[inst.sr] || 0;
         const payNow = Number(payMap[inst.sr] ?? 0);
-        return (Number.isFinite(payNow) ? payNow : 0) + conc >= view.calculatedDue - 0.01;
+        return toPaise(payNow) + toPaise(conc) >= toPaise(view.calculatedDue);
     };
 
     const isInstallmentSelectable = (inst: FeeInstallment): boolean => {
@@ -620,7 +637,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                     if (!validSet.has(p.sr)) return false;
                     const conc = nextConc[p.sr] || 0;
                     const payNow = Number(nextPay[p.sr] ?? 0);
-                    return (Number.isFinite(payNow) ? payNow : 0) + conc >= v.calculatedDue - 0.01;
+                    return toPaise(payNow) + toPaise(conc) >= toPaise(v.calculatedDue);
                 });
 
             if (earlierSameTypeCleared) {
@@ -673,15 +690,15 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
 
     const handleApplyConcession = () => {
         if (selectedConcession === '0') {
+            const updated: Record<number, string> = { ...itemPayAmounts };
+            for (const item of installments.filter(i => selectedIds.includes(i.sr))) {
+                updated[item.sr] = String(getInstallmentView(item).calculatedDue);
+            }
+            const pruned = pruneLaterSameCategorySelections(selectedIds, updated, {});
+            setSelectedIds(pruned.ids);
+            setItemPayAmounts(pruned.payMap);
+            setItemConcessions(pruned.concMap);
             setAppliedConcession(0);
-            setItemConcessions({});
-            setItemPayAmounts(prev => {
-                const updated: Record<number, string> = { ...prev };
-                for (const item of installments.filter(i => selectedIds.includes(i.sr))) {
-                    updated[item.sr] = String(getInstallmentView(item).calculatedDue);
-                }
-                return updated;
-            });
             return;
         }
 
@@ -718,20 +735,22 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
             }
         }
 
-        setItemConcessions(newItemConcessions);
-        setAppliedConcession(totalDiscount);
-        setItemPayAmounts(prev => {
-            const nextPay = { ...prev };
-            for (const item of selectedItemsList) {
-                const maxPay = Math.max(
-                    0,
-                    getInstallmentView(item).calculatedDue - (newItemConcessions[item.sr] || 0)
-                );
-                const cur = Number(prev[item.sr] ?? maxPay);
-                nextPay[item.sr] = String(Math.round(Math.min(cur, maxPay) * 100) / 100);
-            }
-            return nextPay;
-        });
+        const nextPay: Record<number, string> = { ...itemPayAmounts };
+        for (const item of selectedItemsList) {
+            const maxPay = Math.max(
+                0,
+                getInstallmentView(item).calculatedDue - (newItemConcessions[item.sr] || 0)
+            );
+            const cur = Number(nextPay[item.sr] ?? maxPay);
+            nextPay[item.sr] = String(Math.round(Math.min(cur, maxPay) * 100) / 100);
+        }
+        const pruned = pruneLaterSameCategorySelections(selectedIds, nextPay, newItemConcessions);
+        setSelectedIds(pruned.ids);
+        setItemPayAmounts(pruned.payMap);
+        setItemConcessions(pruned.concMap);
+        setAppliedConcession(
+            Object.values(pruned.concMap).reduce((s, v) => s + (Number(v) || 0), 0)
+        );
 
         if (skippedItems.length > 0) {
             alert(
@@ -789,7 +808,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
         }
     };
 
-    const handleReset = () => {
+    const handleReset = (preserveNotice = false) => {
         setSelectedIds([]);
         setItemPayAmounts({});
         setSelectedConcession('0');
@@ -805,7 +824,9 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
         setChequeNo('');
         setBankName('');
         setChequeDate('');
-        setReconciliationBlockMessage('');
+        if (!preserveNotice) {
+            setReconciliationBlockMessage('');
+        }
         setIdempotencyKey(generateIdempotencyKey());
     };
 
@@ -904,6 +925,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
             const groupedReceiptItems = groupInstallments(receiptLineItemsRaw);
 
             if (response.data.reconciliation_warning) {
+                preserveNoticeOnInstallmentsRef.current = true;
                 setReconciliationBlockMessage(
                     'Payment recorded. Note: One or more installments have a historical ledger discrepancy flagged for Admin reconciliation.'
                 );
@@ -956,19 +978,27 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
             }
             setShowReceipt(true);
 
-            const params = new URLSearchParams();
-            if (selectedClass) params.append('class', selectedClass);
-            if (selectedSection) params.append('section', selectedSection);
-            params.append("branch", branchParam);
+            try {
+                const params = new URLSearchParams();
+                if (selectedClass) params.append('class', selectedClass);
+                if (selectedSection) params.append('section', selectedSection);
+                params.append("branch", branchParam);
 
-            const stResponse = await api.get(`/fees/students?${params}`);
-            const stData = stResponse.data;
-            setStudents(Array.isArray(stData) ? stData : stData.students || []);
+                const stResponse = await api.get(`/fees/students?${params}`);
+                const stData = stResponse.data;
+                setStudents(Array.isArray(stData) ? stData : stData.students || []);
 
-            const instResponse = await api.get(
-                `/fees/student-details/${selectedStudent.student_id}?branch=${branchParam}`
-            );
-            setInstallments(instResponse.data.installments || []);
+                const instResponse = await api.get(
+                    `/fees/student-details/${selectedStudent.student_id}?branch=${branchParam}`
+                );
+                setInstallments(instResponse.data.installments || []);
+            } catch (refreshError: any) {
+                console.error('Payment succeeded, but balance refresh failed:', refreshError);
+                preserveNoticeOnInstallmentsRef.current = true;
+                setReconciliationBlockMessage(
+                    'Payment was recorded, but student balances could not be refreshed. Please reload or re-select the student.'
+                );
+            }
         } catch (error: any) {
             console.error('Error recording payment:', error);
             const errMsg = error.response?.data?.error || "Failed to record payment";
@@ -981,7 +1011,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
     const handleCloseReceipt = () => {
         setShowReceipt(false);
         setReceiptData(null);
-        handleReset();
+        handleReset(Boolean(reconciliationBlockMessage));
     };
 
     const RupeeIcon = () => <span className="font-sans">₹</span>;
@@ -1066,8 +1096,18 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                             </div>
 
                             {reconciliationBlockMessage && (
-                                <div className="rounded border border-amber-400 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-                                    <strong>Ledger Notice:</strong> {reconciliationBlockMessage}
+                                <div className="flex items-start justify-between gap-2 rounded border border-amber-400 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                                    <div>
+                                        <strong>Ledger Notice:</strong> {reconciliationBlockMessage}
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => setReconciliationBlockMessage('')}
+                                        className="font-bold text-amber-800 hover:text-amber-950"
+                                        aria-label="Dismiss notice"
+                                    >
+                                        ×
+                                    </button>
                                 </div>
                             )}
 
@@ -1431,7 +1471,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                                         {isCollectingFee ? 'Processing...' : 'Collect Fee'}
                                     </button>
                                     <button
-                                        onClick={handleReset}
+                                        onClick={() => handleReset(false)}
                                         className="px-4 py-2 text-sm font-medium text-gray-700 bg-gray-200 rounded-md hover:bg-gray-300 shadow-sm focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-gray-400"
                                     >
                                         Reset
@@ -1465,7 +1505,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                                     <span>Show Cancelled</span>
                                 </label>
                                 <button
-                                    onClick={() => setShowHistory(false)}
+                                    onClick={closeHistoryModal}
                                     className="text-gray-500 hover:text-gray-700"
                                 >
                                     ✕
@@ -1623,7 +1663,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                         </table>
                         <div className="mt-4 flex justify-end">
                             <button
-                                onClick={() => setShowHistory(false)}
+                                onClick={closeHistoryModal}
                                 className="px-4 py-2 bg-gray-200 rounded hover:bg-gray-300"
                             >
                                 Close

@@ -375,6 +375,20 @@ class Phase2TransactionsTestCase(unittest.TestCase):
             db.session.flush()
         db.session.rollback()
 
+        # Expired status must still be checked against persisted DB status
+        with self.assertRaises(ImmutableLedgerError):
+            pay_a = FeePayment.query.filter_by(receipt_no=res_a["receipt_no"]).first()
+            db.session.expire(pay_a, ["status"])
+            pay_a.status = "A"
+            db.session.flush()
+        db.session.rollback()
+
+        pay_b = FeePayment.query.filter_by(receipt_no=res_b["receipt_no"]).first()
+        db.session.expire(pay_b, ["status"])
+        pay_b.status = "I"
+        db.session.flush()
+        db.session.rollback()
+
     def test_fail_closed_legacy_reconciliation_and_gate2d_maker_checker_unblock(self):
         # (a) Stored paid_amount (1000) disagrees with FeePayment ledger sum (500)
         sf_mismatch = StudentFee(
@@ -1341,6 +1355,412 @@ class Phase2TransactionsTestCase(unittest.TestCase):
             headers=self._headers(self.cashier),
         )
         self.assertEqual(r_pos2.get_json()["cash_in_hand"], 3000.0)
+
+    def test_remittance_approval_permissions_conflict_and_stale_refresh(self):
+        """Cover #2, #3, #7: role enforcement, 409 on opposite decision, and locked refresh."""
+        from models import RemittanceMaster
+
+        rem = RemittanceMaster(
+            id=201,
+            remittance_no="REM-HYD-TEST-001",
+            branch_id=1,
+            academic_year="2026-2027",
+            business_date=date.today(),
+            cash_in_hand=Decimal("1000.00"),
+            deposit_amount=Decimal("1000.00"),
+            remaining_cash=Decimal("0.00"),
+            status="Pending",
+            is_active=True,
+        )
+        db.session.add(rem)
+        db.session.commit()
+        rem_id = rem.id
+
+        # Non-reviewer (Accountant) must be denied
+        r_denied = self.client.patch(
+            f"/api/remittances/{rem_id}/status",
+            json={"status": "Approved"},
+            headers=self._headers(self.cashier),
+        )
+        self.assertEqual(r_denied.status_code, 403, r_denied.get_json())
+        db.session.refresh(rem)
+        self.assertEqual(rem.status, "Pending")
+
+        # Admin approves
+        r_app = self.client.patch(
+            f"/api/remittances/{rem_id}/status",
+            json={"status": "Approved"},
+            headers=self._headers(self.admin_a),
+        )
+        self.assertEqual(r_app.status_code, 200, r_app.get_json())
+        db.session.refresh(rem)
+        self.assertEqual(rem.status, "Approved")
+        first_approver = rem.approved_by
+
+        # Same-status retry is idempotent 200
+        r_same = self.client.patch(
+            f"/api/remittances/{rem_id}/status",
+            json={"status": "Approved"},
+            headers=self._headers(self.director_b),
+        )
+        self.assertEqual(r_same.status_code, 200, r_same.get_json())
+        db.session.refresh(rem)
+        self.assertEqual(rem.approved_by, first_approver)
+
+        # Opposite decision returns 409 conflict
+        r_opp = self.client.patch(
+            f"/api/remittances/{rem_id}/status",
+            json={"status": "Rejected"},
+            headers=self._headers(self.director_b),
+        )
+        self.assertEqual(r_opp.status_code, 409, r_opp.get_json())
+        self.assertEqual(r_opp.get_json().get("error_code"), "REMITTANCE_ALREADY_FINALIZED")
+        db.session.refresh(rem)
+        self.assertEqual(rem.status, "Approved")
+
+    def test_fy_reversal_scoping_schema_error_and_undated_legacy_reconciliation(self):
+        """Cover #1, #5, #6: FY scoping on today_cancelled, inspection errors, undated legacy debits."""
+        from unittest.mock import patch
+        from models import FeePayment
+
+        today = date.today()
+        # Undated legacy cash payment in 2026-2027, cancelled today
+        sf = StudentFee(
+            id=80,
+            student_id=101,
+            fee_type_id=1,
+            total_fee=Decimal("500.00"),
+            concession=Decimal("0.00"),
+            paid_amount=Decimal("100.00"),
+            due_amount=Decimal("400.00"),
+            status="Partial",
+            academic_year="2026-2027",
+            month="May Fee",
+            is_active=True,
+        )
+        db.session.add(sf)
+        db.session.add(
+            FeePayment(
+                receipt_no="LEG-UNDATED-01",
+                branch="MS HifzAcademy Tolichowki",
+                location="Hyderabad",
+                academic_year="2026-2027",
+                student_id=101,
+                class_name="Hifz",
+                installment_name="May Fee",
+                fee_type="Tuition Fee",
+                gross_amount=Decimal("500.00"),
+                concession_amount=Decimal("0.00"),
+                net_payable=Decimal("500.00"),
+                amount_paid=Decimal("100.00"),
+                due_amount=Decimal("400.00"),
+                payment_mode="Cash",
+                payment_date=None,
+                status="A",
+            )
+        )
+        db.session.commit()
+
+        r_cancel = self.client.post(
+            "/api/fees/receipts/LEG-UNDATED-01/cancel",
+            json={"reason": "Test undated legacy cancel", "student_id": 101},
+            headers=self._headers(self.admin_a),
+        )
+        self.assertEqual(r_cancel.status_code, 200, r_cancel.get_json())
+
+        # Prior FY (2025-2026) must NOT include today's reversal in today_cancelled
+        prior_headers = {**self._headers(self.cashier), "X-Academic-Year": "2025-2026"}
+        r_prior_pos = self.client.get(
+            "/api/remittances/cash-position?branch_id=1",
+            headers=prior_headers,
+        )
+        self.assertEqual(r_prior_pos.status_code, 200, r_prior_pos.get_json())
+        self.assertEqual(r_prior_pos.get_json()["today_cancelled"], 0.0)
+
+        # Current FY (2026-2027) includes today_cancelled and undated debit -> net 0.0
+        r_curr_pos = self.client.get(
+            "/api/remittances/cash-position?branch_id=1&academic_year=2026-2027",
+            headers=self._headers(self.cashier),
+        )
+        self.assertEqual(r_curr_pos.status_code, 200, r_curr_pos.get_json())
+        self.assertEqual(r_curr_pos.get_json()["today_cancelled"], 100.0)
+        self.assertEqual(r_curr_pos.get_json()["cash_in_hand"], 0.0)
+
+        # Month-wise and details reconciliation match cash_in_hand == 0.0
+        r_mw = self.client.get(
+            "/api/reports/reconciliation/month-wise?academic_year=2026-2027&branch=MS+HifzAcademy+Tolichowki",
+            headers=self._headers(self.admin_a),
+        )
+        self.assertEqual(r_mw.status_code, 200, r_mw.get_json())
+        self.assertEqual(r_mw.get_json()[-1]["cash_in_hand"], 0.0)
+
+        r_det = self.client.get(
+            "/api/reports/reconciliation/details?academic_year=2026-2027&branch=MS+HifzAcademy+Tolichowki",
+            headers=self._headers(self.admin_a),
+        )
+        self.assertEqual(r_det.status_code, 200, r_det.get_json())
+        self.assertTrue(any(row.get("date_formatted") == "Undated (Legacy)" for row in r_det.get_json()))
+        self.assertEqual(r_det.get_json()[-1]["cash_in_hand"], 0.0)
+
+        # Schema inspection failure must propagate (500), not silently fall back to legacy 200
+        with patch("routes.report_routes.inspect", side_effect=RuntimeError("db inspect failed")):
+            r_fail = self.client.get(
+                "/api/reports/reconciliation/month-wise?academic_year=2026-2027&branch=MS+HifzAcademy+Tolichowki",
+                headers=self._headers(self.admin_a),
+            )
+            self.assertEqual(r_fail.status_code, 500)
+
+    def test_per_installment_due_canonical_membership_and_receipt_integrity(self):
+        """Cover #8, #9, #10: per-installment due, canonical due membership, and R2 integrity after R1 cancel."""
+        # Two installments: #1 overpaid by 20 (100 gross, 10 conc, 110 paid -> 0 due), #2 underpaid (100 gross, 10 conc, 20 paid -> 70 due)
+        sf1 = StudentFee(
+            id=81,
+            student_id=101,
+            fee_type_id=1,
+            total_fee=Decimal("100.00"),
+            concession=Decimal("10.00"),
+            paid_amount=Decimal("110.00"),
+            due_amount=Decimal("0.00"),
+            status="Paid",
+            academic_year="2026-2027",
+            month="July Fee",
+            due_date=date(2026, 4, 1),
+            is_active=True,
+        )
+        sf2 = StudentFee(
+            id=82,
+            student_id=101,
+            fee_type_id=1,
+            total_fee=Decimal("100.00"),
+            concession=Decimal("10.00"),
+            paid_amount=Decimal("20.00"),
+            due_amount=Decimal("70.00"),
+            status="Partial",
+            academic_year="2026-2027",
+            month="August Fee",
+            due_date=date(2026, 4, 1),
+            is_active=True,
+        )
+        # Student 102: canonical due 60 (100 gross, 40 paid, 0 conc) even with stored due_amount=0
+        st102 = Student(
+            student_id=102,
+            admission_no="HTC2602",
+            first_name="Zaid",
+            last_name="Ali",
+            academic_year="2026-2027",
+            branch="MS HifzAcademy Tolichowki",
+            location="Hyderabad",
+            clazz="Hifz",
+            section="A",
+            status="Active",
+        )
+        sf3 = StudentFee(
+            id=83,
+            student_id=102,
+            fee_type_id=1,
+            total_fee=Decimal("100.00"),
+            concession=Decimal("0.00"),
+            paid_amount=Decimal("40.00"),
+            due_amount=Decimal("0.00"),
+            status="Paid",
+            academic_year="2026-2027",
+            month="June Fee",
+            due_date=date(2026, 4, 1),
+            is_active=True,
+        )
+        db.session.add_all([st102, sf1, sf2, sf3])
+        db.session.commit()
+
+        r_std = self.client.get(
+            "/api/reports/fees/standard-due",
+            headers=self._headers(self.admin_a),
+        )
+        self.assertEqual(r_std.status_code, 200, r_std.get_json())
+        by_sid = {row["student_id"]: row for row in r_std.get_json()}
+        self.assertEqual(by_sid[101]["calculated_due_amount"], 70.0)
+        self.assertIn(102, by_sid)
+        self.assertEqual(by_sid[102]["calculated_due_amount"], 60.0)
+
+        r_conc = self.client.get(
+            "/api/reports/fees/concession-report",
+            headers=self._headers(self.admin_a),
+        )
+        self.assertEqual(r_conc.status_code, 200, r_conc.get_json())
+        conc_by_sid = {row["student_id"]: row for row in r_conc.get_json()["concessions"]}
+        self.assertEqual(conc_by_sid[101]["calculated_due_amount"], 70.0)
+
+        r_due = self.client.get("/api/reports/fees/due", headers=self._headers(self.admin_a))
+        self.assertEqual(r_due.status_code, 200, r_due.get_json())
+        due_by_sid = {row["student_id"]: row for row in r_due.get_json()}
+        self.assertIn(102, due_by_sid)
+        self.assertEqual(due_by_sid[102]["calculated_due_amount"], 60.0)
+
+        # #9: R1 and R2 on a clean installment; cancelling R1 must not mutate R2's frozen printed amounts
+        sf4 = StudentFee(
+            id=84,
+            student_id=101,
+            fee_type_id=1,
+            total_fee=Decimal("500.00"),
+            concession=Decimal("0.00"),
+            paid_amount=Decimal("0.00"),
+            due_amount=Decimal("500.00"),
+            status="Pending",
+            academic_year="2026-2027",
+            month="November Fee",
+            is_active=True,
+        )
+        db.session.add(sf4)
+        db.session.commit()
+
+        r1 = self.client.post(
+            "/api/fees/payment",
+            json={
+                "student_id": 101,
+                "payment_mode": "Cash",
+                "idempotency_key": "r1-integrity",
+                "fee_allocations": [{"student_fee_id": 84, "amount": "100.00", "concession_amount": "0.00"}],
+            },
+            headers=self._headers(self.cashier),
+        ).get_json()["receipt_no"]
+        r2 = self.client.post(
+            "/api/fees/payment",
+            json={
+                "student_id": 101,
+                "payment_mode": "Cash",
+                "idempotency_key": "r2-integrity",
+                "fee_allocations": [{"student_fee_id": 84, "amount": "150.00", "concession_amount": "0.00"}],
+            },
+            headers=self._headers(self.cashier),
+        ).get_json()["receipt_no"]
+
+        r2_before = self.client.get(
+            f"/api/reports/fees/receipt/{r2}?student_id=101",
+            headers=self._headers(self.admin_a),
+        ).get_json()
+
+        r_c1 = self.client.post(
+            f"/api/fees/receipts/{r1}/cancel",
+            json={"reason": "Cancel R1", "student_id": 101},
+            headers=self._headers(self.admin_a),
+        )
+        self.assertEqual(r_c1.status_code, 200, r_c1.get_json())
+
+        r2_after = self.client.get(
+            f"/api/reports/fees/receipt/{r2}?student_id=101",
+            headers=self._headers(self.admin_a),
+        ).get_json()
+
+        for key in ("paid", "amount", "due", "consolidated_net_payable", "previously_paid", "cumulative_paid"):
+            self.assertEqual(r2_before[key], r2_after[key])
+
+    def test_reconciliation_proposal_baseline_orphan_without_fees_and_unresolved_branch_fail_closed(self):
+        """Cover #4, #5, #6 in fee_reconciliation_service."""
+        from types import SimpleNamespace
+        from services.fee_reconciliation_service import (
+            list_student_fee_adjustments,
+            propose_student_fee_adjustment,
+            run_dry_run_reconciliation,
+        )
+
+        # #4: Stored paid=0, active ledger=40 -> proposing -10 must succeed (net 30 >= 0)
+        sf = StudentFee(
+            id=85,
+            student_id=101,
+            fee_type_id=1,
+            total_fee=Decimal("100.00"),
+            concession=Decimal("0.00"),
+            paid_amount=Decimal("0.00"),
+            due_amount=Decimal("100.00"),
+            status="Pending",
+            academic_year="2026-2027",
+            month="December Fee",
+            is_active=True,
+        )
+        db.session.add(sf)
+        db.session.add(
+            FeePayment(
+                receipt_no="LEG-BASE-40",
+                branch="MS HifzAcademy Tolichowki",
+                location="Hyderabad",
+                academic_year="2026-2027",
+                student_id=101,
+                student_fee_id=85,
+                class_name="Hifz",
+                installment_name="December Fee",
+                fee_type="Tuition Fee",
+                gross_amount=Decimal("100.00"),
+                concession_amount=Decimal("0.00"),
+                net_payable=Decimal("100.00"),
+                amount_paid=Decimal("40.00"),
+                due_amount=Decimal("60.00"),
+                payment_mode="Cash",
+                payment_date=date.today(),
+                status="A",
+            )
+        )
+        # #5: Student 103 has no active StudentFee rows, only an unmapped legacy payment
+        st103 = Student(
+            student_id=103,
+            admission_no="HTC2603",
+            first_name="Omar",
+            last_name="Farooq",
+            academic_year="2026-2027",
+            branch="MS HifzAcademy Tolichowki",
+            location="Hyderabad",
+            clazz="Hifz",
+            section="A",
+            status="Active",
+        )
+        db.session.add(st103)
+        db.session.add(
+            FeePayment(
+                receipt_no="LEG-ORPHAN-103",
+                branch="MS HifzAcademy Tolichowki",
+                location="Hyderabad",
+                academic_year="2026-2027",
+                student_id=103,
+                student_fee_id=None,
+                class_name="Hifz",
+                installment_name="Unknown Fee",
+                fee_type="Tuition Fee",
+                gross_amount=Decimal("100.00"),
+                concession_amount=Decimal("0.00"),
+                net_payable=Decimal("100.00"),
+                amount_paid=Decimal("50.00"),
+                due_amount=Decimal("50.00"),
+                payment_mode="Cash",
+                payment_date=date.today(),
+                status="A",
+            )
+        )
+        db.session.commit()
+
+        prop, status = propose_student_fee_adjustment(
+            current_user=self.admin_a,
+            data={
+                "student_fee_id": 85,
+                "adjustment_scope": "PAID_BALANCE",
+                "delta_paid_amount": "-10.00",
+                "reason": "Ledger offset test",
+                "evidence_reference": "EV-BASE-1",
+            },
+        )
+        self.assertEqual(status, 201, prop)
+
+        dry = run_dry_run_reconciliation(
+            current_user=self.admin_a,
+            academic_year="2026-2027",
+            student_id=103,
+        )
+        self.assertEqual(dry["summary"]["ambiguous_orphan_payment_count"], 1)
+        self.assertEqual(dry["orphan_payments"][0]["receipt_no"], "LEG-ORPHAN-103")
+
+        # #6: Non-global Admin with unresolvable branch must fail closed (empty results)
+        bad_admin = SimpleNamespace(user_id=99, role="Admin", branch="NONEXISTENT_BRANCH")
+        self.assertEqual(list_student_fee_adjustments(current_user=bad_admin), [])
+        dry_bad = run_dry_run_reconciliation(current_user=bad_admin, academic_year="2026-2027")
+        self.assertEqual(dry_bad["items"], [])
+        self.assertEqual(dry_bad["orphan_payments"], [])
 
 
 if __name__ == "__main__":

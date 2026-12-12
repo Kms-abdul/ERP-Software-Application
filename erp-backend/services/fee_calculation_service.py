@@ -341,6 +341,7 @@ def compute_student_summary_read_view(
     has_any_anomaly = any(v.has_any_anomaly for v in installment_views) or has_balance_discrepancy
     is_settled = all(v.is_settled for v in installment_views)
     is_paid_in_cash = paid_sum > ZERO
+    has_cash_collection = any(v.has_cash_collection for v in installment_views)
 
     if has_balance_discrepancy:
         balance_status = "Discrepancy"
@@ -372,7 +373,7 @@ def compute_student_summary_read_view(
         "has_any_anomaly": has_any_anomaly,
         "is_settled": is_settled,
         "is_paid_in_cash": is_paid_in_cash,
-        "has_cash_collection": is_paid_in_cash,
+        "has_cash_collection": has_cash_collection,
         "balance_status": balance_status,
         "settlement_reason": settlement_reason,
     }
@@ -409,6 +410,7 @@ def _payment_snapshot(p: Any) -> dict[str, Any]:
 
     return {
         "payment_id": getattr(p, "id", None),
+        "student_fee_id": getattr(p, "student_fee_id", None),
         "fee_type": getattr(p, "fee_type", None),
         "installment": getattr(p, "installment_name", None),
         "key": _installment_key(getattr(p, "fee_type", None), getattr(p, "installment_name", None)),
@@ -442,10 +444,12 @@ def aggregate_receipt_with_integrity(
     legacy_paid = quantize_money(sum((s["paid"] for s in snaps), ZERO))
     legacy_due = quantize_money(sum((s["due"] for s in snaps), ZERO))
 
-    # Group snapshots by installment key to detect duplicates/conflicts
-    by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    # Group snapshots by student_fee_id when present, falling back to installment key
+    by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for snap in snaps:
-        by_key.setdefault(snap["key"], []).append(snap)
+        sf_id = snap["student_fee_id"]
+        gkey = ("sf", int(sf_id)) if sf_id is not None else ("key", snap["key"])
+        by_key.setdefault(gkey, []).append(snap)
 
     has_duplicate_lines = any(len(group) > 1 for group in by_key.values())
     conflict_reasons: list[str] = []
@@ -464,8 +468,8 @@ def aggregate_receipt_with_integrity(
     consolidated_net_acc = ZERO
     consolidated_due_acc = ZERO
 
-    for key, group in by_key.items():
-        if student_fees is not None and len(sf_by_key.get(key, [])) > 1:
+    for gkey, group in by_key.items():
+        if gkey[0] == "key" and student_fees is not None and len(sf_by_key.get(gkey[1], [])) > 1:
             has_ambiguous_match = True
 
         if len(group) == 1:
@@ -497,7 +501,7 @@ def aggregate_receipt_with_integrity(
                 due_monotonic = False
                 break
             expected_step = quantize_money(prev["due"] - curr["paid"])
-            if curr["due"] != expected_step and curr["due"] > prev["due"]:
+            if curr["due"] != expected_step:
                 due_monotonic = False
                 break
 

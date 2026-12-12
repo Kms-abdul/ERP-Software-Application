@@ -79,7 +79,7 @@ export function getInstallmentBadge(inst: InstallmentReadView): {
   if (view.isPaidInCash) {
     return { label: 'Partial', tone: 'partial' };
   }
-  return { label: inst.status || 'Pending', tone: 'pending' };
+  return { label: view.balanceStatus, tone: 'pending' };
 }
 
 export function summarizeStudentInstallments(installments: InstallmentReadView[]) {
@@ -101,6 +101,7 @@ export function summarizeStudentInstallments(installments: InstallmentReadView[]
   let totalGross = 0;
   let totalConcession = 0;
   let totalNetPayable = 0;
+  let hasMissingNetPayable = false;
   let currentDue: number | null = null;
   let hasAnyAnomaly = false;
   let hasBalanceDiscrepancy = false;
@@ -113,6 +114,8 @@ export function summarizeStudentInstallments(installments: InstallmentReadView[]
     totalConcession += v.concession;
     if (v.netPayable !== null) {
       totalNetPayable += v.netPayable;
+    } else {
+      hasMissingNetPayable = true;
     }
     if (v.hasAnyAnomaly) hasAnyAnomaly = true;
     if (v.hasBalanceDiscrepancy) hasBalanceDiscrepancy = true;
@@ -130,7 +133,7 @@ export function summarizeStudentInstallments(installments: InstallmentReadView[]
     currentDue: r2(currentDue ?? 0),
     totalGross: r2(totalGross),
     totalConcession: r2(totalConcession),
-    totalNetPayable: r2(totalNetPayable),
+    totalNetPayable: hasMissingNetPayable ? null : r2(totalNetPayable),
     hasAnyAnomaly,
     hasBalanceDiscrepancy,
   };
@@ -244,19 +247,25 @@ export function buildReceiptDataFromApi(
   groupedItems: { title: string; payable: number }[],
   receiptNoFallback: string
 ): FeeReceiptModalData {
+  const rawApi = apiData as CanonicalReceiptResponse & {
+    amount_paid?: number | string;
+    line_items?: CanonicalReceiptResponse['items'];
+  };
+  const lineItems = rawApi.items || rawApi.line_items || [];
   const legacyPaid =
-    toNumericOrNull(apiData.paid) ??
-    (apiData.items || []).reduce((s, p) => s + (toNumericOrNull(p.amount_paid) ?? 0), 0);
+    toNumericOrNull(rawApi.paid) ??
+    toNumericOrNull(rawApi.amount_paid) ??
+    lineItems.reduce((s, p) => s + (toNumericOrNull(p.amount_paid) ?? 0), 0);
   const legacyConc =
-    toNumericOrNull(apiData.concession) ??
-    (apiData.items || []).reduce((s, p) => s + (toNumericOrNull(p.concession_amount) ?? 0), 0);
+    toNumericOrNull(rawApi.concession) ??
+    lineItems.reduce((s, p) => s + (toNumericOrNull(p.concession_amount) ?? 0), 0);
   const legacyGross =
-    toNumericOrNull(apiData.amount) ??
-    (apiData.items || []).reduce((s, p) => s + (toNumericOrNull(p.gross_amount) ?? 0), 0);
-  const legacyPayable = toNumericOrNull(apiData.payable) ?? Math.max(0, legacyGross - legacyConc);
+    toNumericOrNull(rawApi.amount) ??
+    lineItems.reduce((s, p) => s + (toNumericOrNull(p.gross_amount) ?? 0), 0);
+  const legacyPayable = toNumericOrNull(rawApi.payable) ?? Math.max(0, legacyGross - legacyConc);
   const legacyDue =
-    toNumericOrNull(apiData.due) ??
-    (apiData.items || []).reduce((s, p) => s + (toNumericOrNull(p.due_amount) ?? 0), 0);
+    toNumericOrNull(rawApi.due) ??
+    lineItems.reduce((s, p) => s + (toNumericOrNull(p.due_amount) ?? 0), 0);
 
   return {
     studentName: apiData.studentName || apiData.student_name || '',
@@ -295,33 +304,64 @@ export function buildReceiptDataFromApi(
   };
 }
 
+function parseExactDecimal(val: unknown): { sign: 1 | -1; digits: string; scale: number } {
+  if (val === null || val === undefined || val === '') {
+    return { sign: 1, digits: '0', scale: 0 };
+  }
+  const raw = typeof val === 'number' ? (Number.isFinite(val) ? String(val) : '') : String(val).trim();
+  const m = raw.match(/^([+-])?(\d+)(?:\.(\d+))?$/);
+  if (!m) {
+    throw new Error(`Invalid decimal value: ${String(val)}`);
+  }
+  const sign: 1 | -1 = m[1] === '-' ? -1 : 1;
+  const intPart = m[2] || '0';
+  const fracPart = m[3] || '';
+  return { sign, digits: `${intPart}${fracPart}`, scale: fracPart.length };
+}
+
+function sumAndRoundHalfUpTo2(values: unknown[]): string {
+  const parsed = values.map(parseExactDecimal);
+  const maxScale = parsed.reduce((mx, p) => Math.max(mx, p.scale), 2);
+  let total = 0n;
+  for (const p of parsed) {
+    const scaled = BigInt(p.digits) * 10n ** BigInt(maxScale - p.scale);
+    total += p.sign === -1 ? -scaled : scaled;
+  }
+  const neg = total < 0n;
+  const absTotal = neg ? -total : total;
+  const factor = 10n ** BigInt(maxScale - 2);
+  const q = absTotal / factor;
+  const rem = absTotal % factor;
+  const roundedCents = 2n * rem >= factor ? q + 1n : q;
+  const intPart = roundedCents / 100n;
+  const fracPart = (roundedCents % 100n).toString().padStart(2, '0');
+  return `${neg && roundedCents > 0n ? '-' : ''}${intPart.toString()}.${fracPart}`;
+}
+
 /**
  * Combine any duplicate student_fee_id allocations cleanly before submission
- * and serialize decimal amounts as 2-decimal strings.
+ * and serialize decimal amounts as 2-decimal strings using ROUND_HALF_UP.
  */
 export function normalizePaymentAllocations(
   allocations: PaymentAllocationInput[]
 ): { student_fee_id: number; amount: string; concession_amount: string }[] {
-  const byId = new Map<number, { amount: number; concession: number }>();
+  const byId = new Map<number, { amounts: unknown[]; concessions: unknown[] }>();
 
   for (const a of allocations) {
     const id = Number(a.student_fee_id);
     if (!Number.isFinite(id) || id <= 0) continue;
-    const amt = toNumericOrNull(a.amount) ?? 0;
-    const conc = toNumericOrNull(a.concession_amount) ?? 0;
-    const prev = byId.get(id) || { amount: 0, concession: 0 };
-    byId.set(id, {
-      amount: Math.round((prev.amount + amt) * 100) / 100,
-      concession: Math.round((prev.concession + conc) * 100) / 100,
-    });
+    const prev = byId.get(id) || { amounts: [], concessions: [] };
+    prev.amounts.push(a.amount);
+    prev.concessions.push(a.concession_amount);
+    byId.set(id, prev);
   }
 
   return Array.from(byId.entries())
     .sort((a, b) => a[0] - b[0])
     .map(([student_fee_id, sums]) => ({
       student_fee_id,
-      amount: sums.amount.toFixed(2),
-      concession_amount: sums.concession.toFixed(2),
+      amount: sumAndRoundHalfUpTo2(sums.amounts),
+      concession_amount: sumAndRoundHalfUpTo2(sums.concessions),
     }));
 }
 

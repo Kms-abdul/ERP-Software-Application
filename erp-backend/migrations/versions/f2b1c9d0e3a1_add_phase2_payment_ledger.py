@@ -187,24 +187,15 @@ def upgrade():
 
 
 def downgrade():
-    op.drop_index("idx_sfa_sf_status", table_name="student_fee_adjustments")
-    op.drop_index("ix_student_fee_adjustments_branch_id", table_name="student_fee_adjustments")
-    op.drop_index("ix_student_fee_adjustments_student_id", table_name="student_fee_adjustments")
-    op.drop_index("ix_student_fee_adjustments_student_fee_id", table_name="student_fee_adjustments")
     op.drop_table("student_fee_adjustments")
-
-    op.drop_index("ix_fee_payment_reversals_receipt_no", table_name="fee_payment_reversals")
-    op.drop_index("ix_fee_payment_reversals_student_id", table_name="fee_payment_reversals")
-    op.drop_index("ix_fee_payment_reversals_student_fee_id", table_name="fee_payment_reversals")
-    op.drop_index("ix_fee_payment_reversals_receipt_transaction_id", table_name="fee_payment_reversals")
     op.drop_table("fee_payment_reversals")
 
+    op.drop_constraint("fk_fee_payments_receipt_transaction", "fee_payments", type_="foreignkey")
+    op.drop_constraint("fk_fee_payments_student_fee", "fee_payments", type_="foreignkey")
     op.drop_index("idx_fee_payment_sf_status", table_name="fee_payments")
     op.drop_index("idx_fee_payment_student_year_status", table_name="fee_payments")
     op.drop_index("ix_fee_payments_receipt_transaction_id", table_name="fee_payments")
     op.drop_index("ix_fee_payments_student_fee_id", table_name="fee_payments")
-    op.drop_constraint("fk_fee_payments_receipt_transaction", "fee_payments", type_="foreignkey")
-    op.drop_constraint("fk_fee_payments_student_fee", "fee_payments", type_="foreignkey")
     op.drop_column("fee_payments", "concession_origin_status")
     op.drop_column("fee_payments", "prior_paid_amount")
     op.drop_column("fee_payments", "pre_applied_concession_snapshot")
@@ -212,8 +203,4 @@ def downgrade():
     op.drop_column("fee_payments", "receipt_transaction_id")
     op.drop_column("fee_payments", "student_fee_id")
 
-    op.drop_index("idx_fee_receipt_branch_status", table_name="fee_receipt_transactions")
-    op.drop_index("idx_fee_receipt_student_year", table_name="fee_receipt_transactions")
-    op.drop_index("ix_fee_receipt_transactions_branch_id", table_name="fee_receipt_transactions")
-    op.drop_index("ix_fee_receipt_transactions_student_id", table_name="fee_receipt_transactions")
     op.drop_table("fee_receipt_transactions")

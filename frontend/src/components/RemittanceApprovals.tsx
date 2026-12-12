@@ -75,6 +75,19 @@ const RemittanceApprovals: React.FC = () => {
 
   const handleStatusChange = async (id: number, status: 'Approved' | 'Rejected', remarks?: string) => {
     try {
+      const latestRes = await remittanceApi.listRemittances({ status: 'Pending' });
+      const latestList = Array.isArray(latestRes.data) ? latestRes.data : [];
+      const latestItem = latestList.find((r: any) => r.id === id);
+      if (latestItem && latestItem.has_cancelled_receipts && !selectedItem?.has_cancelled_receipts) {
+        setSelectedItem(latestItem);
+        setShowRejectModal(false);
+        setMessage({
+          text: 'A linked receipt in this remittance was cancelled after you opened it. Please review the updated details before confirming.',
+          type: 'error',
+        });
+        return;
+      }
+
       await remittanceApi.updateStatus(id, status, remarks);
       setMessage({
         text: `Remittance successfully marked as ${status}.`,

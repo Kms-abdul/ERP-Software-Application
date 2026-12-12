@@ -239,6 +239,10 @@ const filterData = (data: any[], filters: any) => {
                 concession: newConcession,
                 due_amount: newDue,
                 net_payable: newNet,
+                consolidated_gross_amount: newGross,
+                consolidated_concession: newConcession,
+                consolidated_net_payable: newNet,
+                consolidated_due_amount: newDue,
                 fee_type_str: uniqueFeeTypes
             };
         });
@@ -1925,6 +1929,7 @@ export const DueReport: React.FC = () => {
 
     const totalDue = filteredData.reduce((sum, s) => sum + (s.calculated_due_amount ?? s.due_amount ?? 0), 0);
     const totalFee = filteredData.reduce((sum, s) => sum + (s.gross_fee ?? s.total_fee ?? 0), 0);
+    const totalPaid = filteredData.reduce((sum, s) => sum + (s.paid_amount ?? 0), 0);
 
     const downloadExcel = () => {
         if (!filteredData.length) return;
@@ -2107,12 +2112,12 @@ export const DueReport: React.FC = () => {
                                                         {s.father_mobile}
                                                     </a>
                                                 </td>
-                                                <td className="px-4 py-3 text-right">₹{s.total_fee?.toLocaleString('en-IN')}</td>
+                                                <td className="px-4 py-3 text-right">₹{(s.gross_fee ?? s.total_fee)?.toLocaleString('en-IN')}</td>
                                                 <td className="px-4 py-3 text-right text-green-600">
-                                                    ₹{(s.paid_amount || (s.total_fee - s.due_amount))?.toLocaleString('en-IN')}
+                                                    ₹{(s.paid_amount ?? 0).toLocaleString('en-IN')}
                                                 </td>
                                                 <td className="px-4 py-3 text-right font-bold text-red-600">
-                                                    ₹{s.due_amount?.toLocaleString('en-IN')}
+                                                    ₹{(s.calculated_due_amount ?? s.due_amount)?.toLocaleString('en-IN')}
                                                 </td>
                                             </tr>
                                         );
@@ -2132,7 +2137,7 @@ export const DueReport: React.FC = () => {
                                     <td colSpan={6} className="px-4 py-3 text-right">Total:</td>
                                     <td className="px-4 py-3 text-right">₹{totalFee.toLocaleString('en-IN')}</td>
                                     <td className="px-4 py-3 text-right text-green-600">
-                                        ₹{(totalFee - totalDue).toLocaleString('en-IN')}
+                                        ₹{totalPaid.toLocaleString('en-IN')}
                                     </td>
                                     <td className="px-4 py-3 text-right text-red-600">
                                         ₹{totalDue.toLocaleString('en-IN')}
@@ -2279,6 +2284,7 @@ export const LateFeeDueReport: React.FC = () => {
 
     const totalDue = filteredData.reduce((sum, s) => sum + (s.calculated_due_amount ?? s.due_amount ?? 0), 0);
     const totalFee = filteredData.reduce((sum, s) => sum + (s.gross_fee ?? s.total_fee ?? 0), 0);
+    const totalPaid = filteredData.reduce((sum, s) => sum + (s.paid_amount ?? 0), 0);
 
     const downloadExcel = () => {
         if (!filteredData.length) return;
@@ -2461,12 +2467,12 @@ export const LateFeeDueReport: React.FC = () => {
                                                         {s.father_mobile}
                                                     </a>
                                                 </td>
-                                                <td className="px-4 py-3 text-right">₹{s.total_fee?.toLocaleString('en-IN')}</td>
+                                                <td className="px-4 py-3 text-right">₹{(s.gross_fee ?? s.total_fee)?.toLocaleString('en-IN')}</td>
                                                 <td className="px-4 py-3 text-right text-green-600">
-                                                    ₹{(s.paid_amount || (s.total_fee - s.due_amount))?.toLocaleString('en-IN')}
+                                                    ₹{(s.paid_amount ?? 0).toLocaleString('en-IN')}
                                                 </td>
                                                 <td className="px-4 py-3 text-right font-bold text-red-600">
-                                                    ₹{s.due_amount?.toLocaleString('en-IN')}
+                                                    ₹{(s.calculated_due_amount ?? s.due_amount)?.toLocaleString('en-IN')}
                                                 </td>
                                             </tr>
                                         );
@@ -2486,7 +2492,7 @@ export const LateFeeDueReport: React.FC = () => {
                                     <td colSpan={6} className="px-4 py-3 text-right">Total:</td>
                                     <td className="px-4 py-3 text-right">₹{totalFee.toLocaleString('en-IN')}</td>
                                     <td className="px-4 py-3 text-right text-green-600">
-                                        ₹{(totalFee - totalDue).toLocaleString('en-IN')}
+                                        ₹{totalPaid.toLocaleString('en-IN')}
                                     </td>
                                     <td className="px-4 py-3 text-right text-red-600">
                                         ₹{totalDue.toLocaleString('en-IN')}

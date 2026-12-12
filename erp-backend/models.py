@@ -1,7 +1,7 @@
 from datetime import datetime, date
 from extensions import db, get_now
 from decimal import Decimal
-from sqlalchemy import or_, event
+from sqlalchemy import or_, event, select
 from sqlalchemy.orm import declared_attr
 from sqlalchemy import inspect
 
@@ -1264,6 +1264,13 @@ class FeePaymentReversal(db.Model):
         db.UniqueConstraint("original_payment_id", name="uq_fee_payment_reversal_original"),
     )
 
+    def __init__(self, **kwargs):
+        super().__init__()
+        for k, v in kwargs.items():
+            if not hasattr(type(self), k):
+                raise TypeError(f"{k!r} is an invalid keyword argument for {type(self).__name__}")
+            setattr(self, k, v)
+
 
 class StudentFeeAdjustment(db.Model):
     """Gate 2D maker-checker ledger for resolving legacy StudentFee discrepancies."""
@@ -1317,6 +1324,13 @@ class StudentFeeAdjustment(db.Model):
         ),
         db.Index("idx_sfa_sf_status", "student_fee_id", "approval_status"),
     )
+
+    def __init__(self, **kwargs):
+        super().__init__()
+        for k, v in kwargs.items():
+            if not hasattr(type(self), k):
+                raise TypeError(f"{k!r} is an invalid keyword argument for {type(self).__name__}")
+            setattr(self, k, v)
 
 
 class ConcessionRequest(db.Model, AuditMixin):
@@ -1426,6 +1440,20 @@ def _attr_value_changed(state, field_name):
     return True
 
 
+def _get_status_transition(state, connection, pk_col, status_col, field_name):
+    """Return (old_status, new_status), falling back to DB when history.deleted is empty."""
+    history = state.attrs[field_name].history
+    old_status = history.deleted[0] if history.deleted else None
+    new_status = history.added[0] if history.added else getattr(state.object, field_name)
+    if not history.deleted:
+        pk_val = getattr(state.object, pk_col.key)
+        if pk_val is not None:
+            old_status = connection.execute(
+                select(status_col).where(pk_col == pk_val)
+            ).scalar_one_or_none()
+    return old_status, new_status
+
+
 @event.listens_for(FeePaymentReversal, "before_update")
 def _prevent_reversal_update(mapper, connection, target):
     raise ImmutableLedgerError("fee_payment_reversals is append-only and cannot be updated.")
@@ -1450,9 +1478,9 @@ def _enforce_fee_payment_immutability(mapper, connection, target):
                 f"FeePayment.{field_name} is immutable after creation."
             )
     if _attr_value_changed(state, "status"):
-        history = state.attrs["status"].history
-        old_status = history.deleted[0] if history.deleted else None
-        new_status = history.added[0] if history.added else None
+        old_status, new_status = _get_status_transition(
+            state, connection, FeePayment.id, FeePayment.status, "status"
+        )
         if old_status == "I" and new_status != "I":
             raise ImmutableLedgerError(
                 "Cancelled FeePayment (status='I') cannot be re-activated."
@@ -1473,9 +1501,13 @@ def _enforce_fee_receipt_immutability(mapper, connection, target):
                 f"FeeReceiptTransaction.{field_name} is immutable after creation."
             )
     if _attr_value_changed(state, "lifecycle_status"):
-        history = state.attrs["lifecycle_status"].history
-        old_status = history.deleted[0] if history.deleted else None
-        new_status = history.added[0] if history.added else None
+        old_status, new_status = _get_status_transition(
+            state,
+            connection,
+            FeeReceiptTransaction.id,
+            FeeReceiptTransaction.lifecycle_status,
+            "lifecycle_status",
+        )
         if old_status == "CANCELLED" and new_status != "CANCELLED":
             raise ImmutableLedgerError(
                 "Cancelled FeeReceiptTransaction cannot transition back to POSTED or PENDING."

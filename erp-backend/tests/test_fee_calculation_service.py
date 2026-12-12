@@ -288,6 +288,77 @@ class TestFeeCalculationService(unittest.TestCase):
         self.assertEqual(res["prior_paid_estimation_method"], "LEGACY_ID_ORDER_ACTIVE_SUM")
         self.assertTrue(res["items_meta"][0]["legacy_snapshot_mismatch"])
 
+    def test_summary_preserves_has_cash_collection_when_signed_paid_nets_to_zero(self):
+        v1 = compute_installment_read_view(
+            gross_fee=Decimal("100.00"),
+            concession=Decimal("0.00"),
+            paid_amount=Decimal("20.00"),
+            stored_due_amount=Decimal("80.00"),
+        )
+        v2 = compute_installment_read_view(
+            gross_fee=Decimal("100.00"),
+            concession=Decimal("0.00"),
+            paid_amount=Decimal("-20.00"),
+            stored_due_amount=Decimal("120.00"),
+        )
+        summary = compute_student_summary_read_view([v1, v2])
+        self.assertEqual(summary["paid_amount"], 0.0)
+        self.assertTrue(summary["has_cash_collection"])
+
+    def test_duplicate_snapshot_rejects_due_step_mismatch_and_separates_distinct_sf_ids(self):
+        # 2000 -> 1600 on 500 paid must conflict (expected 1500)
+        p1 = SimpleNamespace(
+            id=1,
+            fee_type="Tuition Fee",
+            installment_name="June Fee",
+            gross_amount=Decimal("2000.00"),
+            concession_amount=Decimal("0.00"),
+            net_payable=Decimal("2000.00"),
+            amount_paid=Decimal("0.00"),
+            due_amount=Decimal("2000.00"),
+        )
+        p2 = SimpleNamespace(
+            id=2,
+            fee_type="Tuition Fee",
+            installment_name="June Fee",
+            gross_amount=Decimal("2000.00"),
+            concession_amount=Decimal("0.00"),
+            net_payable=Decimal("2000.00"),
+            amount_paid=Decimal("500.00"),
+            due_amount=Decimal("1600.00"),
+        )
+        bad = aggregate_receipt_with_integrity([p1, p2])
+        self.assertTrue(bad["has_obligation_snapshot_conflict"])
+        self.assertIsNone(bad["consolidated_due_amount"])
+
+        # Two distinct student_fee_id values with same fee_type/month aggregate independently
+        d1 = SimpleNamespace(
+            id=10,
+            student_fee_id=101,
+            fee_type="Tuition Fee",
+            installment_name="June Fee",
+            gross_amount=Decimal("1000.00"),
+            concession_amount=Decimal("0.00"),
+            net_payable=Decimal("1000.00"),
+            amount_paid=Decimal("400.00"),
+            due_amount=Decimal("600.00"),
+        )
+        d2 = SimpleNamespace(
+            id=11,
+            student_fee_id=102,
+            fee_type="Tuition Fee",
+            installment_name="June Fee",
+            gross_amount=Decimal("1000.00"),
+            concession_amount=Decimal("0.00"),
+            net_payable=Decimal("1000.00"),
+            amount_paid=Decimal("400.00"),
+            due_amount=Decimal("200.00"),
+        )
+        ok = aggregate_receipt_with_integrity([d1, d2])
+        self.assertFalse(ok["has_obligation_snapshot_conflict"])
+        self.assertEqual(ok["consolidated_gross_amount"], 2000.0)
+        self.assertEqual(ok["consolidated_due_amount"], 800.0)
+
 
 if __name__ == "__main__":
     unittest.main()

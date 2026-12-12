@@ -409,12 +409,12 @@ const FeeDueReports: React.FC = () => {
                                                     <td className="px-4 py-3">{s.class} {s.section}</td>
                                                     <td className="px-4 py-3">{s.fee_type}</td>
                                                     <td className="px-4 py-3">{s.installment}</td>
-                                                    <td className="px-4 py-3 text-right">₹{s.total_fee?.toLocaleString('en-IN')}</td>
+                                                    <td className="px-4 py-3 text-right">₹{(s.gross_fee ?? s.total_fee)?.toLocaleString('en-IN')}</td>
                                                     <td className="px-4 py-3 text-right text-green-600">
                                                         ₹{(s.paid_amount)?.toLocaleString('en-IN')}
                                                     </td>
                                                     <td className="px-4 py-3 text-right font-bold text-red-600">
-                                                        ₹{s.due_amount?.toLocaleString('en-IN')}
+                                                        ₹{(s.calculated_due_amount ?? s.due_amount)?.toLocaleString('en-IN')}
                                                     </td>
                                                 </tr>
                                             );

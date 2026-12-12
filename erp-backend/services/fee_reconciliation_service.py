@@ -102,6 +102,7 @@ def run_dry_run_reconciliation(
     effective_branch = (
         branch_hint if has_global_branch_access(current_user) else getattr(current_user, "branch", None)
     )
+    branch_aliases: list[str] = []
     if effective_branch and effective_branch not in (
         "All",
         "All Branches",
@@ -111,13 +112,23 @@ def run_dry_run_reconciliation(
         "all branches",
     ):
         b_id = SequenceService.resolve_branch_id(effective_branch)
-        b_obj = Branch.query.get(b_id) if b_id else None
-        aliases = resolve_branch_aliases(b_obj, effective_branch)
-        if aliases:
-            sf_query = sf_query.filter(Student.branch.in_(aliases))
-
-    all_sfs = sf_query.order_by(StudentFee.student_id.asc(), StudentFee.id.asc()).all()
-    if not all_sfs:
+        b_obj = db.session.get(Branch, b_id) if b_id else None
+        branch_aliases = resolve_branch_aliases(b_obj, effective_branch)
+        if branch_aliases:
+            sf_query = sf_query.filter(Student.branch.in_(branch_aliases))
+        elif not has_global_branch_access(current_user):
+            return {
+                "dry_run": True,
+                "summary": {
+                    "total_checked": 0,
+                    "reconciled_count": 0,
+                    "discrepancy_count": 0,
+                    "ambiguous_orphan_payment_count": 0,
+                },
+                "items": [],
+                "orphan_payments": [],
+            }
+    elif not has_global_branch_access(current_user):
         return {
             "dry_run": True,
             "summary": {
@@ -130,7 +141,38 @@ def run_dry_run_reconciliation(
             "orphan_payments": [],
         }
 
-    student_ids = sorted({sf.student_id for sf in all_sfs})
+    all_sfs = sf_query.order_by(StudentFee.student_id.asc(), StudentFee.id.asc()).all()
+
+    legacy_pay_q = FeePayment.query.filter(
+        FeePayment.status == "A",
+        FeePayment.student_fee_id.is_(None),
+    )
+    if academic_year and academic_year not in ("All", "All Years", "all"):
+        legacy_pay_q = legacy_pay_q.filter(
+            (FeePayment.academic_year == academic_year) | (FeePayment.academic_year.is_(None))
+        )
+    if student_id is not None:
+        legacy_pay_q = legacy_pay_q.filter(FeePayment.student_id == int(student_id))
+    if branch_aliases:
+        legacy_pay_q = legacy_pay_q.filter(FeePayment.branch.in_(branch_aliases))
+    candidate_legacy_payments = legacy_pay_q.order_by(FeePayment.id.asc()).all()
+
+    if not all_sfs and not candidate_legacy_payments:
+        return {
+            "dry_run": True,
+            "summary": {
+                "total_checked": 0,
+                "reconciled_count": 0,
+                "discrepancy_count": 0,
+                "ambiguous_orphan_payment_count": 0,
+            },
+            "items": [],
+            "orphan_payments": [],
+        }
+
+    fee_student_ids = {sf.student_id for sf in all_sfs}
+    legacy_student_ids = {p.student_id for p in candidate_legacy_payments}
+    student_ids = sorted(fee_student_ids | legacy_student_ids)
     sf_ids = [sf.id for sf in all_sfs]
 
     # Preload full active StudentFee sets for accurate legacy 1:1 / multi-fee classification
@@ -153,13 +195,15 @@ def run_dry_run_reconciliation(
     ):
         active_payments_by_student.setdefault(p.student_id, []).append(p)
 
-    adj_map = _approved_adjustments_by_sf(sf_ids)
+    adj_map = _approved_adjustments_by_sf(sf_ids) if sf_ids else {}
 
     pending_adj_rows = (
         StudentFeeAdjustment.query.filter(
             StudentFeeAdjustment.student_fee_id.in_(sf_ids),
             StudentFeeAdjustment.approval_status == "PROPOSED",
         ).all()
+        if sf_ids
+        else []
     )
     pending_by_sf: dict[int, list[int]] = {}
     for adj in pending_adj_rows:
@@ -284,8 +328,9 @@ def list_student_fee_adjustments(
         q = q.filter(StudentFeeAdjustment.approval_status == approval_status)
     if not has_global_branch_access(current_user):
         branch_id = SequenceService.resolve_branch_id(getattr(current_user, "branch", None))
-        if branch_id:
-            q = q.filter(StudentFeeAdjustment.branch_id == branch_id)
+        if not branch_id:
+            return []
+        q = q.filter(StudentFeeAdjustment.branch_id == branch_id)
     rows = q.order_by(StudentFeeAdjustment.id.desc()).all()
     return [_adjustment_to_dict(r) for r in rows]
 
@@ -359,10 +404,32 @@ def propose_student_fee_adjustment(
         if not branch_id:
             raise FeeTransactionError(f"Branch {student.branch} not found.", 400, "INVALID_BRANCH")
 
+        all_sfs = (
+            StudentFee.query.options(selectinload(StudentFee.fee_type))
+            .filter(StudentFee.student_id == student.student_id, StudentFee.is_active == True)
+            .all()
+        )
+        active_payments = (
+            FeePayment.query.filter(
+                FeePayment.student_id == student.student_id,
+                FeePayment.status == "A",
+            )
+            .order_by(FeePayment.id.asc())
+            .all()
+        )
+        app_paid_adj, _ = _approved_adjustments_by_sf([sf.id]).get(sf.id, (ZERO, ZERO))
+        diag = compute_sf_reconciliation_diagnostics(
+            sf,
+            student,
+            all_sfs,
+            active_payments,
+            approved_paid_adjustment=app_paid_adj,
+            has_branch_transfer_history=_student_has_branch_transfer_audit(student.student_id),
+        )
         gross = quantize_money(to_decimal(sf.total_fee) or ZERO)
-        old_paid = quantize_money(to_decimal(sf.paid_amount) or ZERO)
+        baseline_paid = max(ZERO, diag["authoritative_paid_decimal"])
         old_conc = quantize_money(to_decimal(sf.concession) or ZERO)
-        proj_paid = quantize_money(old_paid + d_paid)
+        proj_paid = quantize_money(baseline_paid + d_paid)
         proj_conc = quantize_money(old_conc + d_conc)
         if proj_paid < ZERO or proj_conc < ZERO or proj_conc > gross:
             raise FeeTransactionError(
@@ -464,6 +531,7 @@ def approve_student_fee_adjustment(
         all_sfs = (
             db.session.query(StudentFee)
             .options(selectinload(StudentFee.fee_type))
+            .populate_existing()
             .with_for_update()
             .filter(
                 StudentFee.student_id == adj_peek.student_id,
@@ -478,6 +546,7 @@ def approve_student_fee_adjustment(
 
         adj = (
             db.session.query(StudentFeeAdjustment)
+            .populate_existing()
             .with_for_update()
             .filter_by(id=int(adjustment_id))
             .first()
@@ -607,6 +676,7 @@ def reject_student_fee_adjustment(
 
         adj = (
             db.session.query(StudentFeeAdjustment)
+            .populate_existing()
             .with_for_update()
             .filter_by(id=int(adjustment_id))
             .first()

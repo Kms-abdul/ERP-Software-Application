@@ -47,6 +47,83 @@ FORBIDDEN_TEST_DB_NAMES = frozenset(
     {"erp", "mshifzedu", "prod", "production", "staging", "live", "main"}
 )
 FORBIDDEN_TEST_DB_USERS = frozenset({"root", "admin", "prod_user"})
+FORBIDDEN_TEST_ENGINE_OPTION_KEYS = frozenset({"url", "creator", "async_creator"})
+FORBIDDEN_TEST_CONNECT_ARG_KEYS = frozenset(
+    {
+        "database",
+        "db",
+        "host",
+        "hostname",
+        "port",
+        "user",
+        "username",
+        "password",
+        "passwd",
+        "unix_socket",
+        "read_default_file",
+        "read_default_group",
+        "init_command",
+    }
+)
+
+
+def validate_test_engine_options(engine_options, *, label: str = "SQLALCHEMY_ENGINE_OPTIONS") -> None:
+    """Reject destination-changing engine options while allowing harmless test overrides."""
+    if engine_options is None:
+        return
+    if not isinstance(engine_options, dict):
+        raise RuntimeError(f"{label} in test_config must be a dict.")
+
+    for key in engine_options:
+        if str(key).strip().lower() in FORBIDDEN_TEST_ENGINE_OPTION_KEYS:
+            raise RuntimeError(
+                f"Refusing destination-changing key {key!r} in {label} during test startup."
+            )
+
+    connect_args = engine_options.get("connect_args")
+    if connect_args is not None:
+        if not isinstance(connect_args, dict):
+            raise RuntimeError(f"{label}['connect_args'] in test_config must be a dict.")
+        for key in connect_args:
+            if str(key).strip().lower() in FORBIDDEN_TEST_CONNECT_ARG_KEYS:
+                raise RuntimeError(
+                    f"Refusing destination-changing connect_args key {key!r} in {label} during test startup."
+                )
+
+
+def validate_test_config_isolation(test_config: dict, *, env_db_user: str | None = None) -> None:
+    """Validate test_config DB URI, binds, and engine options before applying to app.config."""
+    if test_config.get("TESTING") is not True:
+        raise RuntimeError("test_config must explicitly set TESTING=True.")
+
+    validate_disposable_test_db_url(
+        test_config.get("SQLALCHEMY_DATABASE_URI"),
+        env_db_user=env_db_user,
+    )
+
+    if "SQLALCHEMY_ENGINE_OPTIONS" in test_config:
+        validate_test_engine_options(
+            test_config.get("SQLALCHEMY_ENGINE_OPTIONS"),
+            label="SQLALCHEMY_ENGINE_OPTIONS",
+        )
+
+    binds = test_config.get("SQLALCHEMY_BINDS")
+    if binds is not None:
+        if not isinstance(binds, dict):
+            raise RuntimeError("SQLALCHEMY_BINDS in test_config must be a dict.")
+        for bind_key, bind_val in binds.items():
+            if isinstance(bind_val, str):
+                validate_disposable_test_db_url(bind_val, env_db_user=env_db_user)
+            elif isinstance(bind_val, dict):
+                validate_disposable_test_db_url(bind_val.get("url"), env_db_user=env_db_user)
+                validate_test_engine_options(
+                    {k: v for k, v in bind_val.items() if k != "url"},
+                    label=f"SQLALCHEMY_BINDS[{bind_key!r}]",
+                )
+            else:
+                raise RuntimeError(
+                    f"Invalid SQLALCHEMY_BINDS[{bind_key!r}] entry in test_config; expected URI string or dict."
+                )
 
 
 def validate_disposable_test_db_url(db_url: str, *, env_db_user: str | None = None) -> str:
@@ -112,12 +189,7 @@ def create_app(test_config=None):
         # -----------------------------
         load_dotenv(os.path.join(basedir, ".env"))
     else:
-        if test_config.get("TESTING") is not True:
-            raise RuntimeError("test_config must explicitly set TESTING=True.")
-        validate_disposable_test_db_url(
-            test_config.get("SQLALCHEMY_DATABASE_URI"),
-            env_db_user=os.getenv("DB_USER"),
-        )
+        validate_test_config_isolation(test_config, env_db_user=os.getenv("DB_USER"))
 
     # -----------------------------
     # CONFIG

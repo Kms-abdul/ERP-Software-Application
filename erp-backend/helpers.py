@@ -301,7 +301,7 @@ def ensure_student_editable(student_id, academic_year, lock_for_update=False):
         academic_year=academic_year
     )
     if lock_for_update:
-        query = query.with_for_update()
+        query = query.populate_existing().with_for_update()
     record = query.first()
 
     if not record:
@@ -631,9 +631,9 @@ def assign_fee_to_student(student_id, fee_structure, is_student_new=False):
             ))
             
         db.session.flush()
-    except Exception as e:
+    except Exception:
         logger.exception("Fee assignment error")
-        traceback.print_exc()
+        raise
 
 def auto_enroll_student_fee(student_id, class_name, year=None, is_student_new=True):
     student = Student.query.get(student_id)
