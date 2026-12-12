@@ -45,7 +45,7 @@ const partialInst: InstallmentReadView = {
   payable: 3500,
   paid: false,
   paidAmount: 1000,
-  dueAmount: 2000,
+  dueAmount: 1500,
   concession: 500,
   gross_fee: 3500,
   net_payable: 3000,

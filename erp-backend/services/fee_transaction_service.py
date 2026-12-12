@@ -455,6 +455,7 @@ def compute_sf_reconciliation_diagnostics(
     *,
     approved_paid_adjustment: Decimal = ZERO,
     has_branch_transfer_history: bool | None = None,
+    preclassified_legacy_mappings: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Computes reconciliation status for a single StudentFee row without mutating DB.
@@ -475,12 +476,15 @@ def compute_sf_reconciliation_diagnostics(
             continue
         if p.academic_year and sf.academic_year and p.academic_year != sf.academic_year:
             continue
-        mapping = classify_legacy_payment_mapping(
-            p,
-            student,
-            all_student_fees,
-            has_branch_transfer_history=has_branch_transfer_history,
-        )
+        if preclassified_legacy_mappings is not None and p.id in preclassified_legacy_mappings:
+            mapping = preclassified_legacy_mappings[p.id]
+        else:
+            mapping = classify_legacy_payment_mapping(
+                p,
+                student,
+                all_student_fees,
+                has_branch_transfer_history=has_branch_transfer_history,
+            )
         cls = mapping["classification"]
         if cls in ("DIRECT_FK", "EXACT_1_TO_1") and mapping["matched_student_fee_id"] == sf.id:
             mapped_payments.append(p)
@@ -1006,6 +1010,16 @@ def create_payment(
 
         has_branch_transfer = _student_has_branch_transfer_audit(student.student_id)
         adj_map = _approved_adjustments_by_sf(list(sf_by_id.keys()))
+        preclassified_legacy_mappings: dict[int, dict[str, Any]] = {
+            p.id: classify_legacy_payment_mapping(
+                p,
+                student,
+                all_student_fees,
+                has_branch_transfer_history=has_branch_transfer,
+            )
+            for p in active_payments
+            if p.status == "A"
+        }
 
         # Pre-validate balance math and record non-blocking legacy diagnostics BEFORE sequence leaf
         alloc_by_sf = {a["student_fee_id"]: a for a in normalized_allocations}
@@ -1022,6 +1036,7 @@ def create_payment(
                 active_payments,
                 approved_paid_adjustment=approved_paid_adj,
                 has_branch_transfer_history=has_branch_transfer,
+                preclassified_legacy_mappings=preclassified_legacy_mappings,
             )
             gross_val = quantize_money(to_decimal(sf.total_fee) or ZERO)
             conc_val = quantize_money(to_decimal(sf.concession) or ZERO)

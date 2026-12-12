@@ -196,43 +196,47 @@ const Header: React.FC<HeaderProps> = ({ toggleSidebar, navigateTo, onLogout, go
 
   return (
     <header className="bg-[#009746] text-white shadow-lg z-50 relative">
-      <nav className="container-fluid mx-auto px-4">
+      <nav className="container-fluid mx-auto px-2 lg:px-4">
         {/* ... (existing nav structure) ... */}
-        <div className="flex items-center justify-between h-16">
-          <div className="flex items-center">
+        <div className="flex flex-wrap lg:flex-nowrap items-center justify-start lg:justify-between gap-x-1 pb-1.5 lg:pb-0 lg:gap-x-0 lg:h-16">
+          <div className="flex items-center h-14 lg:h-auto order-1 lg:order-none flex-shrink-0">
             {/* ... (existing sidebar toggle and logo) ... */}
-            <button onClick={toggleSidebar} className="text-white hover:bg-green-600 p-2 rounded-md focus:outline-none md:hidden mr-2">
+            <button onClick={toggleSidebar} className="text-white hover:bg-green-600 p-2 rounded-md focus:outline-none md:hidden mr-1" aria-label="Open menu">
               <MenuIcon className="w-6 h-6" />
             </button>
             <a href="#" onClick={() => navigateTo('dashboard')} className="flex items-center space-x-3">
-              <img src={HifzAcademylogo} alt="MS Education Academy Logo" className="h-12" />
+              <img src={HifzAcademylogo} alt="MS Education Academy Logo" className="h-9 lg:h-12" />
             </a>
             <div className="hidden md:flex items-center ml-4">
 
             </div>
           </div>
 
-          <div className="flex items-center space-x-2 md:space-x-4">
+          {/* Mobile only: forces the branch / year selectors onto a second row */}
+          <div className="basis-full h-0 order-3 lg:hidden" aria-hidden="true" />
+
+          {/* Mobile: `contents` lets each control sit in the two-row header; md+: original single row */}
+          <div className="contents lg:flex lg:items-center lg:space-x-4">
 
             {/* Location Dropdown (Global Access Only) */}
             {hasGlobalBranchAccess && (
-              <div className="relative mr-2">
+              <div className="relative order-4 lg:order-none lg:mr-2">
                 <button
                   onClick={() => setLocationDropdownOpen(!locationDropdownOpen)}
                   onBlur={() => setTimeout(() => setLocationDropdownOpen(false), 200)}
-                  className="flex items-center space-x-1 hover:bg-green-600 p-2 rounded-md focus:outline-none"
+                  className="flex items-center space-x-1 hover:bg-green-600 max-lg:bg-green-700/40 px-2 py-1.5 lg:p-2 rounded-md focus:outline-none text-xs min-[400px]:text-sm lg:text-base"
                 >
-                  <span className="font-semibold">{selectedLocation === 'All' ? 'All Locations' : selectedLocation}</span>
-                  <ChevronDownIcon className="w-4 h-4" />
+                  <span className="font-semibold max-lg:truncate max-w-[96px] sm:max-w-[160px] lg:max-w-none">{selectedLocation === 'All' ? 'All Locations' : selectedLocation}</span>
+                  <ChevronDownIcon className="w-4 h-4 flex-shrink-0" />
                 </button>
                 {locationDropdownOpen && (
-                  <ul className="absolute right-0 mt-2 w-48 bg-white rounded-md shadow-lg py-1 z-30 text-gray-700">
+                  <ul className="absolute left-0 lg:left-auto lg:right-0 mt-2 w-48 bg-white rounded-md shadow-lg py-1 z-30 text-gray-700">
                     {locationList.map(loc => (
                       <li key={loc}>
                         <a
                           href="#"
                           onClick={(e) => { e.preventDefault(); handleLocationChange(loc); }}
-                          className={`block px-4 py-2 text-sm hover:bg-gray-100 ${selectedLocation === loc ? 'font-bold text-green-700 bg-green-100' : ''}`}
+                          className={`block px-4 py-3 lg:py-2 text-sm hover:bg-gray-100 ${selectedLocation === loc ? 'font-bold text-green-700 bg-green-100' : ''}`}
                         >
                           {loc === 'All' ? 'All Locations' : loc}
                         </a>
@@ -245,23 +249,23 @@ const Header: React.FC<HeaderProps> = ({ toggleSidebar, navigateTo, onLogout, go
 
             {/* Branch Dropdown */}
             {showDropdown ? (
-              <div className="relative">
+              <div className="relative order-4 lg:order-none">
                 <button
                   onClick={() => setBranchDropdownOpen(!branchDropdownOpen)}
                   onBlur={() => setTimeout(() => setBranchDropdownOpen(false), 200)}
-                  className="flex items-center space-x-1 hover:bg-green-600 p-2 rounded-md focus:outline-none"
+                  className="flex items-center space-x-1 hover:bg-green-600 max-lg:bg-green-700/40 px-2 py-1.5 lg:p-2 rounded-md focus:outline-none text-xs min-[400px]:text-sm lg:text-base"
                 >
-                  <span className="font-semibold">{currentBranch === 'All' ? 'All Branches' : currentBranch}</span>
-                  <ChevronDownIcon className="w-4 h-4" />
+                  <span className="font-semibold max-lg:truncate max-w-[110px] sm:max-w-[180px] lg:max-w-none">{currentBranch === 'All' ? 'All Branches' : currentBranch}</span>
+                  <ChevronDownIcon className="w-4 h-4 flex-shrink-0" />
                 </button>
                 {branchDropdownOpen && (
-                  <ul className="absolute right-0 mt-2 w-48 bg-white rounded-md shadow-lg py-1 z-30 text-gray-700 max-h-60 overflow-auto">
+                  <ul className="absolute left-0 lg:left-auto lg:right-0 mt-2 w-48 bg-white rounded-md shadow-lg py-1 z-30 text-gray-700 max-h-60 overflow-auto">
                     {branchOptions.map((branch: string) => (
                       <li key={branch}>
                         <a
                           href="#"
                           onClick={(e) => { e.preventDefault(); handleBranchChange(branch === 'All Branches' ? 'All' : branch); }}
-                          className={`block px-4 py-2 text-sm hover:bg-gray-100 ${currentBranch === (branch === 'All Branches' ? 'All' : branch) ? 'font-bold text-green-700' : ''}`}
+                          className={`block px-4 py-3 lg:py-2 text-sm hover:bg-gray-100 ${currentBranch === (branch === 'All Branches' ? 'All' : branch) ? 'font-bold text-green-700' : ''}`}
                         >
                           {branch}
                         </a>
@@ -272,20 +276,20 @@ const Header: React.FC<HeaderProps> = ({ toggleSidebar, navigateTo, onLogout, go
               </div>
             ) : (
               // Single Branch Display
-              <div className="flex items-center space-x-1 p-2 rounded-md">
-                <span className="font-semibold">{currentBranch === 'All' ? 'All Branches' : currentBranch}</span>
+              <div className="flex items-center space-x-1 px-1.5 py-1.5 lg:p-2 rounded-md text-xs min-[400px]:text-sm lg:text-base min-w-0 order-4 lg:order-none">
+                <span className="font-semibold max-lg:truncate max-w-[110px] sm:max-w-[180px] lg:max-w-none">{currentBranch === 'All' ? 'All Branches' : currentBranch}</span>
               </div>
             )}
 
             {/* Year Dropdown */}
-            <div className="relative">
+            <div className="relative order-4 lg:order-none">
               <button
                 onClick={() => setYearDropdownOpen(!yearDropdownOpen)}
                 onBlur={() => setTimeout(() => setYearDropdownOpen(false), 150)}
-                className="flex items-center space-x-1 hover:bg-green-600 p-2 rounded-md focus:outline-none"
+                className="flex items-center space-x-1 hover:bg-green-600 max-lg:bg-green-700/40 px-2 py-1.5 lg:p-2 rounded-md focus:outline-none text-xs min-[400px]:text-sm lg:text-base"
               >
-                <span>{selectedYear}</span>
-                <ChevronDownIcon className="w-4 h-4" />
+                <span className="max-lg:whitespace-nowrap">{selectedYear}</span>
+                <ChevronDownIcon className="w-4 h-4 flex-shrink-0" />
               </button>
               {yearDropdownOpen && (
                 <ul className="absolute right-0 mt-2 w-40 bg-white rounded-md shadow-lg py-1 z-30 text-gray-700">
@@ -294,7 +298,7 @@ const Header: React.FC<HeaderProps> = ({ toggleSidebar, navigateTo, onLogout, go
                       <a
                         href="#"
                         onClick={(e) => { e.preventDefault(); handleYearChange(year); }}
-                        className="block px-4 py-2 text-sm hover:bg-gray-100"
+                        className="block px-4 py-3 lg:py-2 text-sm hover:bg-gray-100"
                       >
                         {year}
                       </a>
@@ -308,25 +312,25 @@ const Header: React.FC<HeaderProps> = ({ toggleSidebar, navigateTo, onLogout, go
 
 
             {/* Profile Dropdown */}
-            <div className="relative">
+            <div className="relative order-2 lg:order-none ml-auto">
               <button
                 onClick={() => setProfileDropdownOpen(!profileDropdownOpen)}
                 onBlur={() => setTimeout(() => setProfileDropdownOpen(false), 150)}
                 className="flex items-center space-x-2 focus:outline-none hover:bg-green-600 p-1 rounded-md"
               >
-                <img src="https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQpve8QCCPBiCCxagjx5ei3qUSB_7UyDEepfg&s" alt="Profile" className="w-8 h-8 rounded-full object-cover" />
-                <span className="hidden md:inline">{JSON.parse(localStorage.getItem('user') || '{}').username || 'User'}</span>
-                <ChevronDownIcon className="w-4 h-4" />
+                <img src="https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQpve8QCCPBiCCxagjx5ei3qUSB_7UyDEepfg&s" alt="Profile" className="w-7 h-7 lg:w-8 lg:h-8 rounded-full object-cover flex-shrink-0" />
+                <span className="hidden lg:inline">{JSON.parse(localStorage.getItem('user') || '{}').username || 'User'}</span>
+                <ChevronDownIcon className="w-4 h-4 flex-shrink-0" />
               </button>
               {profileDropdownOpen && (
                 <ul className="absolute right-0 mt-2 w-48 bg-white rounded-md shadow-lg py-1 z-30 text-gray-700">
                   <li>
-                    <a href="#" onClick={(e) => { e.preventDefault(); navigateTo('profile'); setProfileDropdownOpen(false); }} className="flex items-center px-4 py-2 text-sm hover:bg-gray-100">
+                    <a href="#" onClick={(e) => { e.preventDefault(); navigateTo('profile'); setProfileDropdownOpen(false); }} className="flex items-center px-4 py-3 lg:py-2 text-sm hover:bg-gray-100">
                       <UserIcon className="w-4 h-4 mr-2" /> Profile
                     </a>
                   </li>
                   <li>
-                    <button onClick={onLogout} className="w-full text-left flex items-center px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 focus:outline-none">
+                    <button onClick={onLogout} className="w-full text-left flex items-center px-4 py-3 lg:py-2 text-sm text-gray-700 hover:bg-gray-100 focus:outline-none">
                       <LogoutIcon className="w-4 h-4 mr-2" /> Logout
                     </button>
                   </li>

@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import Login from "./components/Login";
 import Dashboard from "./components/Dashboard";
+import PwaInstallBanner from "./components/PwaInstallBanner";
 import { auth } from "./api";
 
 export type Page =
@@ -66,6 +67,7 @@ const App: React.FC = () => {
       ) : (
         <Login onLoginSuccess={() => setIsAuthenticated(true)} />
       )}
+      <PwaInstallBanner />
     </>
   );
 };

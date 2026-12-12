@@ -1018,8 +1018,8 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
 
     return (
         <div className="container-fluid mx-auto bg-gray-50">
-            <div className="p-4">
-                <div className="bg-white rounded-lg shadow-lg p-4">
+            <div className="p-1 md:p-4">
+                <div className="bg-white rounded-lg shadow-lg p-3 md:p-4">
                     <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
                         {/* Left Column */}
                         <div className="lg:col-span-3 space-y-4">
@@ -1027,7 +1027,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                                 <RupeeIcon />&nbsp;Charge Fee
                             </h3>
 
-                            <div className="p-4 border rounded-lg shadow-sm bg-violet-50/50 space-y-3">
+                            <div className="p-3 md:p-4 border rounded-lg shadow-sm bg-violet-50/50 space-y-3">
                                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
                                     <input
                                         type="text"
@@ -1072,7 +1072,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                                             </option>
                                         ))}
                                     </select>
-                                    <div className="w-64">
+                                    <div className="w-full sm:w-64 max-md:mt-2">
                                         <select
                                             value={selectedFeeType}
                                             onChange={handleFeeTypeChange}
@@ -1215,19 +1215,19 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
 
                         {/* Right Column */}
                         <div className="lg:col-span-2 space-y-4">
-                            <div className="border rounded-lg p-4 space-y-3 bg-gray-50/50 shadow-sm">
-                                <div className="flex justify-between items-center">
+                            <div className="border rounded-lg p-3 md:p-4 space-y-3 bg-gray-50/50 shadow-sm">
+                                <div className="flex justify-between items-center max-md:flex-wrap max-md:gap-2">
                                     <h3 className="font-semibold text-gray-800">
                                         Fee Structure{' '}
                                         <a href="#" className="text-blue-500 text-sm font-normal hover:underline">
                                             Get Help
                                         </a>
                                     </h3>
-                                    <div className="flex items-center">
+                                    <div className="flex items-center max-md:w-full">
                                         <select
                                             value={selectedConcession}
                                             onChange={e => setSelectedConcession(e.target.value)}
-                                            className="text-sm border rounded-l-md p-1.5 focus:ring-violet-500 focus:border-violet-500"
+                                            className="max-md:flex-1 max-md:min-w-0 max-md:py-2 text-sm border rounded-l-md p-1.5 focus:ring-violet-500 focus:border-violet-500"
                                             disabled={!selectedStudent}
                                         >
                                             <option value="0">Select Concession</option>
@@ -1239,14 +1239,67 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                                         </select>
                                         <button
                                             onClick={handleApplyConcession}
-                                            className="bg-green-500 text-white px-3 py-1.5 text-sm rounded-r-md hover:bg-green-600"
+                                            className="bg-green-500 text-white px-3 py-1.5 max-md:py-2 max-md:px-4 text-sm rounded-r-md hover:bg-green-600"
                                             disabled={!selectedStudent}
                                         >
                                             Apply
                                         </button>
                                     </div>
                                 </div>
-                                <div className="overflow-x-auto">
+                                {/* Mobile (< md): selected installments as cards. Display only - same
+                                    values, handlers and input binding as the table row below. */}
+                                <div className="md:hidden space-y-2">
+                                    {selectedItems.length > 0 ? (
+                                        selectedItems.map(item => {
+                                            const view = getInstallmentView(item);
+                                            const itemConc = itemConcessions[item.sr] || 0;
+                                            const maxPay = Math.max(0, view.calculatedDue - itemConc);
+                                            const enteredPay = Number(itemPayAmounts[item.sr] || 0);
+                                            const payingNow = Math.min(maxPay, Math.max(0, Number.isFinite(enteredPay) ? enteredPay : 0));
+                                            const rowDueAfterPaying = Math.max(0, maxPay - payingNow);
+                                            return (
+                                                <div key={item.sr} className="bg-white border rounded-lg p-3 text-sm">
+                                                    <div className="flex items-start justify-between gap-2">
+                                                        <span className="font-medium text-gray-800">{item.title}</span>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleSelect(item.sr)}
+                                                            className="text-red-500 hover:text-red-700 text-xs font-bold w-9 h-9 -mt-1.5 -mr-1.5 flex items-center justify-center flex-shrink-0"
+                                                            title="Remove from receipt"
+                                                            aria-label={`Remove ${item.title} from receipt`}
+                                                        >
+                                                            ✕
+                                                        </button>
+                                                    </div>
+                                                    <div className="grid grid-cols-3 gap-2 mt-1 text-xs text-gray-500">
+                                                        <div>Payable<div className="text-sm text-gray-900 font-medium">{(view.netPayable ?? view.grossFee).toFixed(0)}</div></div>
+                                                        <div>Paid<div className="text-sm text-gray-900 font-medium">{view.paidAmount.toFixed(0)}</div></div>
+                                                        <div className="text-right">Due<div className="text-sm font-semibold text-red-600">{Math.round(rowDueAfterPaying * 100) / 100}</div></div>
+                                                    </div>
+                                                    <label className="flex items-center justify-between gap-3 mt-2 text-xs text-gray-600">
+                                                        Paying now
+                                                        <input
+                                                            type="number"
+                                                            inputMode="decimal"
+                                                            min="0"
+                                                            max={maxPay}
+                                                            step="any"
+                                                            value={itemPayAmounts[item.sr] ?? ''}
+                                                            onChange={(e) => handleItemPayAmountChange(item, e.target.value)}
+                                                            className="w-36 border border-gray-300 rounded px-3 py-2 text-right text-base font-semibold text-gray-900 focus:outline-none focus:ring-1 focus:ring-violet-500"
+                                                            title={`Max allowed: ₹${maxPay}`}
+                                                        />
+                                                    </label>
+                                                </div>
+                                            );
+                                        })
+                                    ) : (
+                                        <div className="border rounded-lg bg-white p-3 text-center text-sm text-gray-400">
+                                            Select installments to pay
+                                        </div>
+                                    )}
+                                </div>
+                                <div className="overflow-x-auto max-md:hidden">
                                     <table className="w-full text-sm bg-white">
                                         <thead>
                                             <tr className="bg-gray-100">
@@ -1488,10 +1541,10 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
             )}
 
             {showHistory && (
-                <div className="fixed inset-0 bg-black bg-opacity-50 flex justify-center items-center z-50">
-                    <div className="bg-white rounded-lg shadow-xl w-full max-w-4xl max-h-[90vh] overflow-y-auto p-6">
-                        <div className="flex justify-between items-center mb-4">
-                            <h2 className="text-xl font-bold">
+                <div className="fixed inset-0 bg-black bg-opacity-50 flex justify-center items-center max-sm:items-end z-50">
+                    <div className="bg-white rounded-lg max-sm:rounded-b-none shadow-xl w-full max-w-4xl max-h-[90vh] max-sm:max-h-[92dvh] overflow-y-auto p-6 max-sm:p-3">
+                        <div className="flex justify-between items-center mb-4 max-sm:flex-wrap max-sm:gap-2">
+                            <h2 className="text-xl max-sm:text-base font-bold">
                                 Payment History - {selectedStudent?.name} ({localStorage.getItem('academicYear')})
                             </h2>
                             <div className="flex items-center space-x-4">
@@ -1533,6 +1586,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                         )}
                         {/* ────────────────────────────────────────────────────────── */}
 
+                        <div className="overflow-x-auto">
                         <table className="w-full text-sm text-left">
                             <thead className="bg-gray-100">
                                 <tr>
@@ -1661,6 +1715,7 @@ const TakeFee: React.FC<{ navigateTo?: (page: Page) => void }> = () => {
                                 )}
                             </tbody>
                         </table>
+                        </div>
                         <div className="mt-4 flex justify-end">
                             <button
                                 onClick={closeHistoryModal}

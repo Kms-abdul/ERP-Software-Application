@@ -182,11 +182,11 @@ const ApproveConcession: React.FC = () => {
         .reduce((s, r) => s + Number(r.approved_amount ?? r.requested_amount ?? 0), 0);
 
     return (
-        <div className="p-6 bg-gray-50 min-h-screen">
-            <div className="max-w-7xl mx-auto space-y-6">
+        <div className="p-6 max-md:p-0 bg-gray-50 min-h-screen">
+            <div className="max-w-7xl mx-auto space-y-6 max-md:space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                     <div>
-                        <h2 className="text-2xl font-bold text-gray-800 flex items-center">
+                        <h2 className="text-2xl max-md:text-xl font-bold text-gray-800 flex items-center">
                             <span className="text-violet-600 mr-2">₹</span> Approve Student Concessions
                         </h2>
                         <p className="text-sm text-gray-500 mt-0.5">
@@ -257,8 +257,109 @@ const ApproveConcession: React.FC = () => {
                     </div>
                 )}
 
+                {/* Mobile (< md): one card per request - same data and actions as the table */}
+                <div className="md:hidden bg-white rounded-lg border shadow-sm divide-y">
+                    {loading ? (
+                        <div className="py-8 text-center text-sm text-gray-500">Loading concession requests...</div>
+                    ) : filteredRows.length === 0 ? (
+                        <div className="py-8 text-center text-sm text-gray-500">No concession requests found.</div>
+                    ) : (
+                        filteredRows.map((row) => {
+                            const exceedsNow = row.status === 'Pending' && row.requested_amount > row.remaining_due;
+                            return (
+                                <div key={row.id} className="p-3 space-y-2 text-sm">
+                                    <div className="flex items-start justify-between gap-2">
+                                        <div className="min-w-0">
+                                            <div className="font-medium text-gray-900">{row.student_name}</div>
+                                            <div className="text-xs text-gray-500">
+                                                {row.admission_no} · {row.class_name} {row.section || ''} · {row.branch}
+                                            </div>
+                                        </div>
+                                        <span
+                                            className={`px-2 py-0.5 rounded-full text-xs font-medium flex-shrink-0 ${
+                                                row.status === 'Approved'
+                                                    ? 'bg-green-100 text-green-800'
+                                                    : row.status === 'Rejected'
+                                                    ? 'bg-red-100 text-red-800'
+                                                    : 'bg-blue-100 text-blue-800'
+                                            }`}
+                                        >
+                                            {row.status}
+                                        </span>
+                                    </div>
+                                    <div className="text-xs text-gray-700">
+                                        {row.installment_title} · <span className="font-medium">{row.concession_title}</span>
+                                    </div>
+                                    <dl className="grid grid-cols-3 gap-x-2 gap-y-1.5 bg-gray-50 rounded p-2 text-xs">
+                                        <div><dt className="text-gray-500">Total Fee</dt><dd className="text-gray-900">{formatCurrencyINR(row.total_fee)}</dd></div>
+                                        <div><dt className="text-gray-500">Paid</dt><dd className="text-gray-900">{formatCurrencyINR(row.paid_amount)}</dd></div>
+                                        <div><dt className="text-gray-500">Curr. Conc.</dt><dd className="text-gray-900">{formatCurrencyINR(row.current_concession)}</dd></div>
+                                        <div><dt className="text-gray-500">Due Now</dt><dd className="font-semibold text-gray-900">{formatCurrencyINR(row.remaining_due)}</dd></div>
+                                        <div>
+                                            <dt className="text-violet-600">Requested</dt>
+                                            <dd className="font-bold text-violet-700">{formatCurrencyINR(row.requested_amount)}</dd>
+                                            {exceedsNow && <dd className="text-[10px] text-amber-700">(Exceeds live due)</dd>}
+                                        </div>
+                                        <div><dt className="text-gray-500">Due After Appr.</dt><dd className="text-gray-700">{formatCurrencyINR(row.after_approval_due)}</dd></div>
+                                    </dl>
+                                    <div className="text-xs text-gray-600">
+                                        Raised by {row.requested_by_name || '-'}
+                                        {row.requested_at ? ` · ${new Date(row.requested_at).toLocaleDateString('en-IN')}` : ''}
+                                        {row.remarks ? <div className="text-gray-500 italic mt-0.5 break-words">{row.remarks}</div> : null}
+                                        {row.status !== 'Pending' && row.approved_by_name && (
+                                            <div className="text-[11px] text-gray-500 mt-0.5">{row.status} by {row.approved_by_name}</div>
+                                        )}
+                                        {row.rejection_reason && (
+                                            <div className="text-[11px] text-red-600 mt-0.5">{row.rejection_reason}</div>
+                                        )}
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        {row.student_document_id ? (
+                                            <button
+                                                type="button"
+                                                onClick={() => handleViewProof(row.student_document_id!)}
+                                                className="min-h-[40px] px-3 rounded border border-violet-200 text-xs font-medium text-violet-700"
+                                                title={row.document_file_name || 'View Proof Document'}
+                                            >
+                                                View Proof{row.document_type_name ? ` (${row.document_type_name})` : ''}
+                                            </button>
+                                        ) : null}
+                                        {row.status === 'Pending' ? (
+                                            <div className="flex flex-1 justify-end gap-2">
+                                                <button
+                                                    onClick={() => openApproveModal(row)}
+                                                    disabled={actionId === row.id}
+                                                    className="min-h-[40px] px-4 bg-green-600 text-white rounded text-sm font-medium hover:bg-green-700 disabled:opacity-50"
+                                                >
+                                                    Approve
+                                                </button>
+                                                <button
+                                                    onClick={() => {
+                                                        setRejectTarget(row);
+                                                        setRejectReason('');
+                                                    }}
+                                                    disabled={actionId === row.id}
+                                                    className="min-h-[40px] px-4 bg-red-600 text-white rounded text-sm font-medium hover:bg-red-700 disabled:opacity-50"
+                                                >
+                                                    Reject
+                                                </button>
+                                            </div>
+                                        ) : (
+                                            <span className="flex-1 text-right text-xs text-gray-400">
+                                                {row.approved_amount != null
+                                                    ? `Approved: ${formatCurrencyINR(row.approved_amount)}`
+                                                    : 'Closed'}
+                                            </span>
+                                        )}
+                                    </div>
+                                </div>
+                            );
+                        })
+                    )}
+                </div>
+
                 {/* Requests Table */}
-                <div className="bg-white rounded-lg border shadow-sm overflow-x-auto">
+                <div className="bg-white rounded-lg border shadow-sm overflow-x-auto max-md:hidden">
                     <table className="min-w-full divide-y divide-gray-200 text-sm">
                         <thead className="bg-gray-50">
                             <tr>
@@ -397,8 +498,8 @@ const ApproveConcession: React.FC = () => {
 
             {/* Approve Modal */}
             {approveTarget && (
-                <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-                    <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-6 space-y-4">
+                <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4 max-sm:p-0 max-sm:items-end">
+                    <div className="bg-white rounded-lg max-sm:rounded-b-none shadow-xl max-w-md w-full p-6 max-sm:p-4 space-y-4 max-sm:max-h-[92dvh] max-sm:overflow-y-auto">
                         <h3 className="text-lg font-bold text-gray-800">Approve Concession Request</h3>
                         <div className="text-sm text-gray-600 space-y-1 bg-gray-50 p-3 rounded border">
                             <div><strong>Student:</strong> {approveTarget.student_name} ({approveTarget.admission_no})</div>
@@ -471,8 +572,8 @@ const ApproveConcession: React.FC = () => {
 
             {/* Reject Modal */}
             {rejectTarget && (
-                <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-                    <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-6 space-y-4">
+                <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4 max-sm:p-0 max-sm:items-end">
+                    <div className="bg-white rounded-lg max-sm:rounded-b-none shadow-xl max-w-md w-full p-6 max-sm:p-4 space-y-4 max-sm:max-h-[92dvh] max-sm:overflow-y-auto">
                         <h3 className="text-lg font-bold text-gray-800">Reject Concession Request</h3>
                         <div className="text-sm text-gray-600 bg-gray-50 p-3 rounded border">
                             <div><strong>Student:</strong> {rejectTarget.student_name} ({rejectTarget.admission_no})</div>

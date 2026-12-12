@@ -139,11 +139,11 @@ const HBarChart: React.FC<{ data: HBarEntry[]; height?: number }> = ({ data, hei
 // ── KPI Card ──────────────────────────────────────────────────────────────────
 interface KpiProps { title: string; value: string; sub: string; icon: string; color: string; trend?: string; trendUp?: boolean }
 const KpiCard: React.FC<KpiProps> = ({ title, value, sub, icon, color, trend, trendUp }) => (
-  <div className="bg-white rounded-xl border border-slate-100 shadow-sm p-4 flex items-start gap-3 hover:shadow-md transition-shadow">
-    <div className={`w-12 h-12 rounded-xl flex items-center justify-center text-2xl flex-shrink-0 ${color}`}>{icon}</div>
-    <div className="min-w-0">
-      <p className="text-xs text-slate-500 font-medium uppercase tracking-wide">{title}</p>
-      <p className="text-xl font-bold text-slate-800 mt-0.5 truncate">{value}</p>
+  <div className="bg-white rounded-xl border border-slate-100 shadow-sm p-3 sm:p-4 flex flex-col sm:flex-row items-start gap-2 sm:gap-3 hover:shadow-md transition-shadow">
+    <div className={`w-9 h-9 text-lg sm:w-12 sm:h-12 rounded-xl flex items-center justify-center sm:text-2xl flex-shrink-0 ${color}`}>{icon}</div>
+    <div className="min-w-0 max-w-full">
+      <p className="text-[11px] sm:text-xs text-slate-500 font-medium uppercase tracking-wide">{title}</p>
+      <p className="text-lg sm:text-xl font-bold text-slate-800 mt-0.5 break-words sm:truncate">{value}</p>
       <p className="text-xs text-slate-400 mt-0.5">{sub}</p>
       {trend && (
         <p className={`text-xs font-semibold mt-1 ${trendUp ? 'text-emerald-600' : 'text-rose-500'}`}>
@@ -387,7 +387,7 @@ const FinancialDashboard: React.FC = () => {
       </div>
 
       {/* KPI Row */}
-      <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2 sm:gap-3">
         <KpiCard title="Total Students" value={stats.totalStudents.toLocaleString()} sub="" icon="👤" color="bg-blue-50 text-blue-600" />
         <KpiCard title="Total Fee Amount" value={fmtINR(stats.totalFee)} sub="" icon="💰" color="bg-emerald-50 text-emerald-600" />
         <KpiCard title="Total Collected" value={fmtINR(stats.totalCollected)} sub="" icon="🏦" color="bg-violet-50 text-violet-600" />
