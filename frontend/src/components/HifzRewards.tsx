@@ -37,6 +37,7 @@ interface StudentOption {
 interface StudentReward {
   id: number;
   student_id: number;
+  reward_rule_id?: number;
   student_name: string;
   admission_no: string;
   roll_number: number | string;
@@ -127,6 +128,8 @@ const HifzRewards: React.FC = () => {
   const [entryMessage, setEntryMessage] = useState("");
   const [loadingStudents, setLoadingStudents] = useState(false);
   const [savingReward, setSavingReward] = useState(false);
+  const [editingStudentRewardId, setEditingStudentRewardId] = useState<number | null>(null);
+  const [deletingRewardId, setDeletingRewardId] = useState<number | null>(null);
 
   const [studentRewards, setStudentRewards] = useState<StudentReward[]>([]);
   const [loadingReport, setLoadingReport] = useState(true);
@@ -286,8 +289,10 @@ const HifzRewards: React.FC = () => {
     }
   };
 
-  const loadStudents = async () => {
-    if (!selectedBranch || !selectedClass || !selectedSection) {
+  const loadStudents = async (searchTerm = "") => {
+    const trimmedSearch = searchTerm.trim();
+    const hasClassAndSection = Boolean(selectedClass && selectedSection);
+    if (!selectedBranch || (!hasClassAndSection && !trimmedSearch)) {
       setStudents([]);
       return;
     }
@@ -296,10 +301,10 @@ const HifzRewards: React.FC = () => {
     setLoadingStudents(true);
     setEntryMessage("");
     try {
-      const params: Record<string, string> = {
-        class_name: selectedClass,
-        section: selectedSection,
-      };
+      const params: Record<string, string> = {};
+      if (selectedClass) params.class_name = selectedClass;
+      if (selectedSection) params.section = selectedSection;
+      if (!hasClassAndSection && trimmedSearch) params.search = trimmedSearch;
       if (!isAllBranch) {
         params.branch = selectedBranch;
       }
@@ -312,7 +317,7 @@ const HifzRewards: React.FC = () => {
           ? current
           : ""
       );
-      if (!response.data?.length) {
+      if (!response.data?.length && hasClassAndSection) {
         setEntryMessage("No active students found for this branch, class, and section.");
       }
     } catch (error: any) {
@@ -324,15 +329,22 @@ const HifzRewards: React.FC = () => {
   };
 
   useEffect(() => {
+    const trimmedSearch = studentSearch.trim();
     if (selectedBranch && selectedClass && selectedSection) {
       loadStudents();
-    } else {
-      studentRequestId.current += 1;
-      setStudents([]);
-      setLoadingStudents(false);
-      setSelectedStudentId("");
+      return;
     }
-  }, [selectedBranch, selectedClass, selectedSection, isAllBranch]);
+    if (selectedBranch && trimmedSearch) {
+      const timer = window.setTimeout(() => {
+        loadStudents(trimmedSearch);
+      }, 250);
+      return () => window.clearTimeout(timer);
+    }
+    studentRequestId.current += 1;
+    setStudents([]);
+    setLoadingStudents(false);
+    setSelectedStudentId("");
+  }, [selectedBranch, selectedClass, selectedSection, isAllBranch, studentSearch]);
 
   const paraRules = useMemo(
     () => rules.filter((rule) => String(rule.para_number) === selectedPara),
@@ -352,25 +364,75 @@ const HifzRewards: React.FC = () => {
     setSavingReward(true);
     setEntryMessage("");
     try {
-      const response = await api.post("/hifz/student-rewards", {
+      const payload = {
         student_id: Number(selectedStudentId),
         para_number: Number(selectedPara),
         reward_rule_id: Number(selectedRuleId),
         no_of_days: Number(daysTaken),
         performance_type: performance,
-      });
+      };
+      const response = editingStudentRewardId
+        ? await api.put(`/hifz/student-rewards/${editingStudentRewardId}`, payload)
+        : await api.post("/hifz/student-rewards", payload);
       const reward = response.data.reward as StudentReward;
       setEntryMessage(
         `${response.data.message} Reward amount: ₹${reward.reward_amount.toFixed(2)}.`
       );
+      setEditingStudentRewardId(null);
       setSelectedPara("");
       setSelectedRuleId("");
       setDaysTaken("");
+      setPerformance("Excellent");
       await loadStudentRewards();
     } catch (error: any) {
       setEntryMessage(error.response?.data?.message || "Unable to save student reward.");
     } finally {
       setSavingReward(false);
+    }
+  };
+
+  const startEditStudentReward = (reward: StudentReward) => {
+    const matchedRule =
+      rules.find((rule) => rule.id === reward.reward_rule_id) ||
+      rules.find(
+        (rule) =>
+          rule.para_number === reward.para_number &&
+          rule.days_limit === reward.days_limit
+      );
+    setEditingStudentRewardId(reward.id);
+    setSelectedPara(String(reward.para_number));
+    setSelectedRuleId(matchedRule ? String(matchedRule.id) : "");
+    setDaysTaken(String(reward.no_of_days));
+    setPerformance(reward.performance_type);
+    setEntryMessage("");
+  };
+
+  const cancelEditStudentReward = () => {
+    setEditingStudentRewardId(null);
+    setSelectedPara("");
+    setSelectedRuleId("");
+    setDaysTaken("");
+    setPerformance("Excellent");
+    setEntryMessage("");
+  };
+
+  const deleteStudentReward = async (reward: StudentReward) => {
+    if (!window.confirm(`Delete Para ${reward.para_number} reward entry?`)) {
+      return;
+    }
+    setDeletingRewardId(reward.id);
+    setEntryMessage("");
+    try {
+      const response = await api.delete(`/hifz/student-rewards/${reward.id}`);
+      if (editingStudentRewardId === reward.id) {
+        cancelEditStudentReward();
+      }
+      setEntryMessage(response.data.message || "Reward entry deleted.");
+      await loadStudentRewards();
+    } catch (error: any) {
+      setEntryMessage(error.response?.data?.message || "Unable to delete student reward.");
+    } finally {
+      setDeletingRewardId(null);
     }
   };
 
@@ -445,9 +507,11 @@ const HifzRewards: React.FC = () => {
 
   const openStudentDetails = (studentId: number) => {
     setSelectedStudentId(String(studentId));
+    setEditingStudentRewardId(null);
     setSelectedPara("");
     setSelectedRuleId("");
     setDaysTaken("");
+    setPerformance("Excellent");
     setEntryMessage("");
   };
 
@@ -733,12 +797,14 @@ const HifzRewards: React.FC = () => {
                 <h3 className="font-semibold text-slate-900">
                   {selectedClass && selectedSection
                     ? `${selectedClass} · Section ${selectedSection}`
+                    : studentSearch.trim()
+                    ? "Search Results"
                     : "Students"}
                 </h3>
                 <p className="mt-1 text-sm text-slate-500">
                   {loadingStudents
                     ? "Loading students..."
-                    : `${students.length} student${students.length === 1 ? "" : "s"}`}
+                    : `${filteredStudents.length} student${filteredStudents.length === 1 ? "" : "s"}`}
                 </p>
               </div>
               <label className="relative w-full sm:max-w-xs">
@@ -747,9 +813,19 @@ const HifzRewards: React.FC = () => {
                   value={studentSearch}
                   onChange={(event) => setStudentSearch(event.target.value)}
                   placeholder="Search name, admission no. or roll"
-                  className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm"
-                  disabled={!students.length}
+                  className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-8 text-sm"
+                  disabled={!selectedBranch}
                 />
+                {studentSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setStudentSearch("")}
+                    aria-label="Clear student search"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
               </label>
             </div>
 
@@ -772,16 +848,18 @@ const HifzRewards: React.FC = () => {
                         Loading students...
                       </td>
                     </tr>
-                  ) : !selectedClass || !selectedSection ? (
+                  ) : (!selectedClass || !selectedSection) && !studentSearch.trim() ? (
                     <tr>
                       <td colSpan={6} className="px-5 py-10 text-center text-slate-500">
-                        Select a class and section to display all students.
+                        Select a class and section, or search by name, admission no., or roll.
                       </td>
                     </tr>
                   ) : filteredStudents.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="px-5 py-10 text-center text-slate-500">
-                        {students.length ? "No students match your search." : "No students found for this section."}
+                        {students.length || studentSearch.trim()
+                          ? "No students match your search."
+                          : "No students found for this section."}
                       </td>
                     </tr>
                   ) : filteredStudents.map((student) => {
@@ -801,6 +879,12 @@ const HifzRewards: React.FC = () => {
                       >
                         <td className="px-5 py-3.5">
                           <span className="font-medium text-slate-900">{student.student_name}</span>
+                          {(!selectedClass || !selectedSection) && (
+                            <p className="text-xs text-slate-500">
+                              {student.class_name}
+                              {student.section ? ` · Section ${student.section}` : ""}
+                            </p>
+                          )}
                         </td>
                         <td className="px-5 py-3.5 text-slate-600">{student.admission_no}</td>
                         <td className="px-5 py-3.5 text-slate-600">{student.roll_number || "—"}</td>
@@ -1122,17 +1206,18 @@ const HifzRewards: React.FC = () => {
                           <th className="px-4 py-3">Performance</th>
                           <th className="px-4 py-3">Result</th>
                           <th className="px-4 py-3">Amount</th>
+                          <th className="px-4 py-3 text-right">Actions</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {selectedStudentRewards.length === 0 ? (
                           <tr>
-                            <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                            <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
                               No previous rewards for this student.
                             </td>
                           </tr>
                         ) : selectedStudentRewards.map((reward) => (
-                          <tr key={reward.id}>
+                          <tr key={reward.id} className={editingStudentRewardId === reward.id ? "bg-amber-50/60" : undefined}>
                             <td className="whitespace-nowrap px-4 py-3">{reward.completed_date}</td>
                             <td className="px-4 py-3">Para {reward.para_number}</td>
                             <td className="px-4 py-3">{reward.days_limit} days</td>
@@ -1148,6 +1233,25 @@ const HifzRewards: React.FC = () => {
                               </span>
                             </td>
                             <td className="px-4 py-3 font-medium">₹{reward.reward_amount.toFixed(2)}</td>
+                            <td className="whitespace-nowrap px-4 py-3 text-right">
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => startEditStudentReward(reward)}
+                                  className="text-xs font-medium text-emerald-700 hover:text-emerald-900 hover:underline"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteStudentReward(reward)}
+                                  disabled={deletingRewardId === reward.id}
+                                  className="text-xs font-medium text-red-600 hover:text-red-800 hover:underline disabled:opacity-50"
+                                >
+                                  {deletingRewardId === reward.id ? "Deleting..." : "Delete"}
+                                </button>
+                              </div>
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -1156,7 +1260,20 @@ const HifzRewards: React.FC = () => {
                 </section>
 
                 <section className="rounded-xl border border-slate-200 p-5">
-                  <h3 className="mb-4 font-semibold text-slate-900">Add a reward for this student</h3>
+                  <div className="mb-4 flex items-center justify-between gap-3">
+                    <h3 className="font-semibold text-slate-900">
+                      {editingStudentRewardId ? "Edit reward entry" : "Add a reward for this student"}
+                    </h3>
+                    {editingStudentRewardId && (
+                      <button
+                        type="button"
+                        onClick={cancelEditStudentReward}
+                        className="text-xs font-medium text-slate-600 hover:text-slate-900 hover:underline"
+                      >
+                        Cancel edit
+                      </button>
+                    )}
+                  </div>
                   <form onSubmit={saveStudentReward} className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <label className="text-sm font-medium text-slate-700">
                       Para
@@ -1239,7 +1356,11 @@ const HifzRewards: React.FC = () => {
                         disabled={savingReward || !selectedRule}
                         className="rounded-lg bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        {savingReward ? "Saving..." : "Save reward"}
+                        {savingReward
+                          ? "Saving..."
+                          : editingStudentRewardId
+                          ? "Update reward"
+                          : "Save reward"}
                       </button>
                     </div>
                   </form>

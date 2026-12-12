@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import Header from './Header';
 import Sidebar from './Sidebar';
 import MainContent from './MainContent';
@@ -19,6 +19,7 @@ import StudentAttendance from './StudentAttendance';
 import StudentAdministration from './StudentAdministration';
 import ConcessionMaster from './ConcessionMaster';
 import StudentConcession from './StudentConcession';
+import ApproveConcession from './ApproveConcession';
 import UpdateStudentFeeStructure from './UpdateStudentFeeStructure';
 import UpdateRebateDate from './UpdateRebateDate';
 import FeeReports from './FeeReports';
@@ -39,30 +40,45 @@ import ReconciliationDashboard from './ReconciliationDashboard';
 import FeeDueReports from './FeeDueReports';
 import FinancialLayout from './FinancialLayout';
 import { useNavigationHistory } from '../hooks/useNavigationHistory';
+import type { Page } from '../App';
 
 const financialPages = [
   'fee', 'fee-type', 'class-fee-structure', 'assign-special-fee',
-  'fee-installments', 'take-fee', 'concession-master', 'student-concession',
+  'fee-installments', 'take-fee', 'concession-master', 'student-concession', 'approve-concession',
   'update-student-fee-structure', 'update-rebate-date', 'fee-reports',
   'deleted-receipts', 'fee-concession-report', 'adjust-fee-report', 'fee-due-reports',
   'petty-cash', 'petty-cash-report', 'fund-allocation', 'month-wise-ledger', 'user-daily-report',
   'remittance-deposit', 'remittance-approvals', 'reconciliation-dashboard'
 ];
 
+const isMobileViewport = () =>
+  typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches;
+
 interface DashboardProps {
   onLogout: () => void;
 }
 
 const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  // Desktop (>= 1024px) keeps the sidebar open by default (unchanged). Tablets
+  // start with the existing collapsed icon rail and phones with the drawer
+  // closed, so content gets the width.
+  const [isSidebarOpen, setIsSidebarOpen] = useState(() =>
+    typeof window === 'undefined' || window.matchMedia('(min-width: 1024px)').matches
+  );
   const {
     currentPage,
-    navigateTo,
+    navigateTo: navigateToPage,
     goBack,
     goForward,
     canGoBack,
     canGoForward
   } = useNavigationHistory('dashboard');
+
+  // Same navigation as before; on phones the drawer also closes after a tap.
+  const navigateTo = useCallback((page: Page) => {
+    navigateToPage(page);
+    if (isMobileViewport()) setIsSidebarOpen(false);
+  }, [navigateToPage]);
 
   const toggleSidebar = () => {
     setIsSidebarOpen(!isSidebarOpen);
@@ -79,7 +95,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
   return (
     <div className="flex min-h-screen bg-white">
       <Sidebar isOpen={isSidebarOpen} toggleSidebar={toggleSidebar} navigateTo={navigateTo} currentPage={currentPage} />
-      <div className="flex flex-col flex-1 overflow-auto">
+      <div className="flex flex-col flex-1 min-w-0 overflow-auto">
         <Header
           toggleSidebar={toggleSidebar}
           navigateTo={navigateTo}
@@ -90,7 +106,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
           canGoForward={canGoForward}
         />
         <main className="flex-1">
-        <div className="mx-auto w-full max-w-[1920px] px-4">
+        <div className="mx-auto w-full max-w-[1920px] px-2 md:px-4">
           {isTeacher && !teacherAllowedPages.includes(currentPage) ? (
             <Administration navigateTo={navigateTo} />
           ) : (
@@ -107,6 +123,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
                   {currentPage === 'take-fee' && <TakeFee navigateTo={navigateTo} />}
                   {currentPage === 'concession-master' && <ConcessionMaster />}
                   {currentPage === 'student-concession' && <StudentConcession />}
+                  {currentPage === 'approve-concession' && <ApproveConcession />}
                   {currentPage === 'update-student-fee-structure' && <UpdateStudentFeeStructure />}
                   {currentPage === 'update-rebate-date' && <UpdateRebateDate />}
                   {currentPage === 'fee-reports' && <FeeReports />}

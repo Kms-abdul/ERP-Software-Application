@@ -7,6 +7,8 @@ interface MonthLedgerRow {
   particulars: string;
   debit: number;
   credit: number;
+  remitted_credit?: number;
+  cancelled_credit?: number;
   cash_in_hand: number;
   is_opening: boolean;
 }
@@ -23,6 +25,7 @@ interface DetailLedgerRow {
   credit: number;
   cash_in_hand: number;
   is_opening: boolean;
+  is_cancelled_entry?: boolean;
 }
 
 const ReconciliationDashboard: React.FC = () => {
@@ -349,7 +352,7 @@ const ReconciliationDashboard: React.FC = () => {
                         Debit (Fee Collected in Cash)
                       </th>
                       <th className="p-3.5 border-b border-slate-200 text-right w-1/4 text-rose-800 bg-rose-50/50">
-                        Credit (Remittance Deposited)
+                        Credit (Remitted / Cancelled)
                       </th>
                       <th className="p-3.5 border-b border-slate-200 text-right w-1/4 text-blue-900 bg-blue-50/60 font-bold">
                         Cash in Hand (Running Balance)
@@ -401,7 +404,12 @@ const ReconciliationDashboard: React.FC = () => {
                           {formatCurrency(row.debit)}
                         </td>
                         <td className="p-3.5 text-right font-semibold text-rose-700 border-r border-slate-100">
-                          {formatCurrency(row.credit)}
+                          <div>{formatCurrency(row.credit)}</div>
+                          {(row.cancelled_credit || 0) > 0 && (
+                            <div className="text-[11px] font-medium text-amber-700 mt-0.5">
+                              (Remit: ₹{(row.remitted_credit || 0).toLocaleString('en-IN')} · Cancel: ₹{(row.cancelled_credit || 0).toLocaleString('en-IN')})
+                            </div>
+                          )}
                         </td>
                         <td className={`p-3.5 text-right font-bold ${row.cash_in_hand < 0 ? 'text-rose-600 bg-rose-50/30' : 'text-blue-800 bg-blue-50/20'
                           }`}>
@@ -533,6 +541,7 @@ const ReconciliationDashboard: React.FC = () => {
                     {!loading && detailData.map((row, idx) => {
                       const isReceipt = row.voucher_type === 'Fee Receipt';
                       const isRemit = row.voucher_type === 'Remittance Deposit';
+                      const isCancelled = row.voucher_type === 'Receipt Cancelled' || Boolean(row.is_cancelled_entry);
                       const isOpening = row.is_opening;
 
                       return (
@@ -540,9 +549,11 @@ const ReconciliationDashboard: React.FC = () => {
                           key={idx}
                           className={`transition-colors ${isOpening
                             ? 'bg-amber-50/70 font-bold text-slate-900'
-                            : isRemit
-                              ? 'bg-rose-50/10 hover:bg-rose-50/30'
-                              : 'hover:bg-slate-50'
+                            : isCancelled
+                              ? 'bg-amber-50/40 hover:bg-amber-50/70'
+                              : isRemit
+                                ? 'bg-rose-50/10 hover:bg-rose-50/30'
+                                : 'hover:bg-slate-50'
                             }`}
                         >
                           <td className="p-3 text-center text-slate-400 font-semibold border-r border-slate-100">
@@ -553,7 +564,7 @@ const ReconciliationDashboard: React.FC = () => {
                           </td>
                           <td className="p-3 font-mono text-xs font-semibold border-r border-slate-100">
                             {isOpening ? '-' : (
-                              <span className={`px-2 py-0.5 rounded ${isReceipt ? 'bg-blue-100 text-blue-800' : 'bg-purple-100 text-purple-800'
+                              <span className={`px-2 py-0.5 rounded ${isCancelled ? 'bg-amber-100 text-amber-900' : isReceipt ? 'bg-blue-100 text-blue-800' : 'bg-purple-100 text-purple-800'
                                 }`}>
                                 {row.voucher_no}
                               </span>
@@ -562,9 +573,11 @@ const ReconciliationDashboard: React.FC = () => {
                           <td className="p-3 whitespace-nowrap border-r border-slate-100">
                             <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${isOpening
                               ? 'bg-amber-100 text-amber-900'
-                              : isReceipt
-                                ? 'text-emerald-700 bg-emerald-50 border border-emerald-200/60'
-                                : 'text-rose-700 bg-rose-50 border border-rose-200/60'
+                              : isCancelled
+                                ? 'text-amber-800 bg-amber-100 border border-amber-300'
+                                : isReceipt
+                                  ? 'text-emerald-700 bg-emerald-50 border border-emerald-200/60'
+                                  : 'text-rose-700 bg-rose-50 border border-rose-200/60'
                               }`}>
                               {row.voucher_type}
                             </span>

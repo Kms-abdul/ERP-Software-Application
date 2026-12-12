@@ -11,6 +11,7 @@ interface FinancialLayoutProps {
 const FinancialLayout: React.FC<FinancialLayoutProps> = ({ children, currentPage, navigateTo }) => {
   const user = JSON.parse(localStorage.getItem('user') || '{}');
   const isAdmin = (user.role === 'Admin' || user.role === 'Director');
+  const isTeacher = user.role === 'Teacher';
 
   const [activeTab, setActiveTab] = useState<string>('Dashboard');
   const menuItems = [
@@ -68,8 +69,9 @@ const FinancialLayout: React.FC<FinancialLayoutProps> = ({ children, currentPage
       id: 'concessions',
       icon: <UserIcon className="w-5 h-5" />,
       subItems: [
-        { name: 'Concession Template', page: 'concession-master' as Page, icon: <DocumentIcon className="w-4 h-4" /> },
+        ...(isAdmin ? [{ name: 'Concession Template', page: 'concession-master' as Page, icon: <DocumentIcon className="w-4 h-4" /> }] : []),
         { name: 'Set Student Concession', page: 'student-concession' as Page, icon: <UserIcon className="w-4 h-4" /> },
+        ...(isAdmin ? [{ name: 'Approve Concession', page: 'approve-concession' as Page, icon: <DiscountIcon className="w-4 h-4" /> }] : []),
       ]
     }
   ];
@@ -80,7 +82,7 @@ const FinancialLayout: React.FC<FinancialLayoutProps> = ({ children, currentPage
   if (currentPage !== 'fee') {
     return (
       <div className="flex flex-col h-full bg-slate-50 overflow-hidden">
-        <div className="flex-1 overflow-y-auto p-6 relative">
+        <div className="flex-1 overflow-y-auto p-1 md:p-6 relative">
           {children}
         </div>
       </div>
@@ -93,13 +95,13 @@ const FinancialLayout: React.FC<FinancialLayoutProps> = ({ children, currentPage
       <div className="flex-1 flex flex-col h-full overflow-hidden">
         {/* Financial Header */}
         <div className="bg-white border-b border-slate-200 shadow-sm z-20 relative flex flex-col">
-          <div className="px-6 py-4 flex items-center justify-between">
-            <h2 className="text-2xl font-semibold text-slate-900 flex items-center">
+          <div className="px-3 md:px-6 py-3 md:py-4 flex items-center justify-between gap-2">
+            <h2 className="text-lg md:text-2xl font-semibold text-slate-900 flex items-center min-w-0">
               <span className="text-blue-600 mr-2">₹</span> Financial Administration
             </h2>
             <button
               onClick={() => navigateTo('take-fee' as Page)}
-              className="flex items-center gap-2 px-5 py-2.5 bg-blue-700 hover:bg-blue-800 active:bg-blue-900 text-white text-sm font-semibold rounded-lg shadow-md hover:shadow-lg transition-all duration-200"
+              className="flex items-center gap-2 px-3 md:px-5 py-2.5 flex-shrink-0 whitespace-nowrap bg-blue-700 hover:bg-blue-800 active:bg-blue-900 text-white text-sm font-semibold rounded-lg shadow-md hover:shadow-lg transition-all duration-200"
             >
               <ReceiptIcon className="w-4 h-4" />
               Collect Fee
@@ -107,9 +109,12 @@ const FinancialLayout: React.FC<FinancialLayoutProps> = ({ children, currentPage
           </div>
 
           {/* Main Navigation Tabs */}
-          <div className="px-6 flex space-x-8 border-t border-slate-100 bg-white overflow-visible">
+          <div className="px-3 md:px-6 flex space-x-6 md:space-x-8 border-t border-slate-100 bg-white overflow-x-auto md:overflow-visible">
             {menuItems.map((item, idx) => {
-              if (!isAdmin && (item.id === 'feeMasters' || item.id === 'concessions' || item.id === 'reports')) {
+              if (!isAdmin && (item.id === 'feeMasters' || item.id === 'reports')) {
+                return null;
+              }
+              if (isTeacher && item.id === 'concessions') {
                 return null;
               }
 
@@ -125,7 +130,7 @@ const FinancialLayout: React.FC<FinancialLayoutProps> = ({ children, currentPage
                       navigateTo(item.page as Page);
                     }
                   }}
-                  className={`flex items-center py-4 border-b-2 text-sm font-medium transition-colors whitespace-nowrap ${isActive
+                  className={`flex items-center py-3 md:py-4 border-b-2 text-sm font-medium transition-colors whitespace-nowrap ${isActive
                     ? 'border-blue-600 text-blue-700'
                     : 'border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300'
                     }`}
@@ -141,26 +146,26 @@ const FinancialLayout: React.FC<FinancialLayoutProps> = ({ children, currentPage
         </div>
 
         {/* Content */}
-        <div className="flex-1 overflow-y-auto bg-slate-50 p-6 relative">
+        <div className="flex-1 overflow-y-auto bg-slate-50 p-2 md:p-6 relative">
           {activeTab === 'Dashboard' ? (
             children
           ) : (
             <div className="max-w-7xl mx-auto">
-              <h3 className="text-xl font-semibold text-slate-800 mb-6 flex items-center">
+              <h3 className="text-lg md:text-xl font-semibold text-slate-800 mb-3 md:mb-6 flex items-center">
                 <span className="text-blue-600 mr-3">{activeMenu?.icon}</span>
                 {activeTab} Modules
               </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2 md:gap-5">
                 {activeMenu?.subItems?.map((sub, idx) => (
                   <button
                     key={idx}
                     onClick={() => navigateTo(sub.page)}
-                    className="group relative bg-white rounded-xl p-6 border border-slate-200 hover:border-blue-300 hover:shadow-lg transition-all duration-200 text-left focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2"
+                    className="group relative bg-white rounded-xl p-4 md:p-6 flex items-center gap-3 md:block border border-slate-200 hover:border-blue-300 hover:shadow-lg transition-all duration-200 text-left focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2"
                   >
-                    <div className={`bg-blue-50 text-blue-600 w-14 h-14 rounded-xl flex items-center justify-center mb-4 group-hover:scale-105 transition-transform duration-200`}>
+                    <div className={`bg-blue-50 text-blue-600 w-11 h-11 md:w-14 md:h-14 flex-shrink-0 rounded-xl flex items-center justify-center md:mb-4 group-hover:scale-105 transition-transform duration-200`}>
                       {sub.icon}
                     </div>
-                    <h4 className="font-semibold text-slate-900 text-base mb-1 group-hover:text-blue-600 transition-colors">
+                    <h4 className="font-semibold text-slate-900 text-base md:mb-1 group-hover:text-blue-600 transition-colors">
                       {sub.name}
                     </h4>
                   </button>

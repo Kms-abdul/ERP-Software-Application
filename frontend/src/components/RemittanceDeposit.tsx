@@ -23,8 +23,10 @@ const RemittanceDeposit: React.FC = () => {
     cash_in_hand: number;
     opening_balance: number;
     today_collection: number;
+    today_cancelled: number;
     today_remitted: number;
     total_cash_collected: number;
+    total_cash_cancelled: number;
     total_remitted: number;
     unremitted_receipts: any[];
     branch_name: string;
@@ -32,8 +34,10 @@ const RemittanceDeposit: React.FC = () => {
     cash_in_hand: 0,
     opening_balance: 0,
     today_collection: 0,
+    today_cancelled: 0,
     today_remitted: 0,
     total_cash_collected: 0,
+    total_cash_cancelled: 0,
     total_remitted: 0,
     unremitted_receipts: [],
     branch_name: ''
@@ -111,8 +115,10 @@ const RemittanceDeposit: React.FC = () => {
           cash_in_hand: res.data.cash_in_hand || 0,
           opening_balance: res.data.opening_balance || 0,
           today_collection: res.data.today_collection || 0,
+          today_cancelled: res.data.today_cancelled || 0,
           today_remitted: res.data.today_remitted || 0,
           total_cash_collected: res.data.total_cash_collected || 0,
+          total_cash_cancelled: res.data.total_cash_cancelled || 0,
           total_remitted: res.data.total_remitted || 0,
           unremitted_receipts: res.data.unremitted_receipts || [],
           branch_name: res.data.branch_name || ''
@@ -409,20 +415,34 @@ const RemittanceDeposit: React.FC = () => {
                 <span className="text-3xl font-extrabold text-blue-600">₹{(cashPosition.today_collection || 0).toLocaleString()}</span>
                 <span className="text-xs font-semibold px-2 py-1 bg-blue-50 text-blue-700 rounded-full">Cash Fee</span>
               </div>
+              {cashPosition.today_cancelled > 0 && (
+                <p className="text-xs font-bold text-rose-600 mt-1">
+                  - ₹{cashPosition.today_cancelled.toLocaleString()} Cancelled today
+                </p>
+              )}
               <p className="text-xs text-slate-500 mt-2">Today's collection of fee in cash mode</p>
             </div>
 
-            <div className="bg-gradient-to-br from-amber-50 to-orange-50 rounded-xl p-5 shadow-sm border border-amber-300 flex flex-col justify-between relative overflow-hidden">
-              <div className="absolute top-0 right-0 bg-amber-500 text-white text-[10px] font-black uppercase px-2 py-0.5 rounded-bl shadow">
+            <div className={`rounded-xl p-5 shadow-sm border flex flex-col justify-between relative overflow-hidden ${(cashPosition.cash_in_hand || 0) < 0 ? 'bg-rose-50 border-rose-300' : 'bg-gradient-to-br from-amber-50 to-orange-50 border-amber-300'}`}>
+              <div className={`absolute top-0 right-0 text-white text-[10px] font-black uppercase px-2 py-0.5 rounded-bl shadow ${(cashPosition.cash_in_hand || 0) < 0 ? 'bg-rose-600' : 'bg-amber-500'}`}>
                 🔒 System Locked
               </div>
-              <span className="text-xs font-black uppercase tracking-wider text-amber-800">Current Cash in Hand</span>
+              <span className={`text-xs font-black uppercase tracking-wider ${(cashPosition.cash_in_hand || 0) < 0 ? 'text-rose-800' : 'text-amber-800'}`}>Current Cash in Hand</span>
               <div className="mt-3">
-                <span className="text-3xl font-black text-amber-900">₹{(cashPosition.cash_in_hand || 0).toLocaleString()}</span>
+                <span className={`text-3xl font-black ${(cashPosition.cash_in_hand || 0) < 0 ? 'text-rose-700' : 'text-amber-900'}`}>
+                  {(cashPosition.cash_in_hand || 0) < 0 ? `-₹${Math.abs(cashPosition.cash_in_hand).toLocaleString()}` : `₹${(cashPosition.cash_in_hand || 0).toLocaleString()}`}
+                </span>
               </div>
-              <p className="text-[11px] font-semibold text-amber-800 mt-2">
-                ⚠️ Cash in Hand = Opening Balance + Today Collection {cashPosition.today_remitted > 0 ? `(minus today's deposits ₹${cashPosition.today_remitted.toLocaleString()})` : ''}
+              <p className={`text-[11px] font-semibold mt-2 ${(cashPosition.cash_in_hand || 0) < 0 ? 'text-rose-700' : 'text-amber-800'}`}>
+                ⚠️ Cash in Hand = Opening Balance + Today Collection
+                {cashPosition.today_cancelled > 0 ? ` - Today Cancelled (₹${cashPosition.today_cancelled.toLocaleString()})` : ''}
+                {cashPosition.today_remitted > 0 ? ` - Today Deposits (₹${cashPosition.today_remitted.toLocaleString()})` : ''}
               </p>
+              {(cashPosition.cash_in_hand || 0) < 0 && (
+                <p className="text-[11px] font-bold text-rose-800 mt-1">
+                  Post-remittance cancellation / excess remittance carry-forward will be offset by upcoming cash collections.
+                </p>
+              )}
             </div>
           </div>
 
@@ -773,6 +793,11 @@ const RemittanceDeposit: React.FC = () => {
                           }`}>
                           {rem.status === 'Approved' ? '✓ Approved' : rem.status === 'Rejected' ? '✕ Rejected' : '⌛ Pending HO Review'}
                         </span>
+                        {rem.has_cancelled_receipts && (
+                          <div className="mt-1 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-300 rounded px-2 py-0.5 inline-block">
+                            ⚠ ₹{Number(rem.cancelled_linked_amount || 0).toLocaleString()} Receipt Cancelled
+                          </div>
+                        )}
                       </td>
                       <td className="p-3 text-center space-x-1.5 whitespace-nowrap">
                         {rem.attachment_path && (

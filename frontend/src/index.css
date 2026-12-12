@@ -28,3 +28,53 @@ tspan {
         print-color-adjust: exact;
     }
 }
+/* ── Mobile login (phones only). Login.tsx uses inline styles, so these
+      overrides need !important. They do not apply at >= 768px. ── */
+@media (max-width: 767px) {
+  .login-root {
+    flex-direction: column !important;
+    width: 100% !important;
+    height: auto !important;
+    min-height: 100vh;
+    min-height: 100dvh;
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
+  }
+  /* Decorative 4 MB background panel: hidden (and therefore not downloaded) on phones */
+  .login-left,
+  .login-curve {
+    display: none !important;
+  }
+  .login-right {
+    flex: 1 1 auto !important;
+    width: 100% !important;
+    height: auto !important;
+    min-height: 100vh;
+    min-height: 100dvh;
+    margin-left: 0 !important;
+    padding: max(24px, env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom)) !important;
+    justify-content: center !important;
+  }
+  .login-logo {
+    display: block;
+    max-width: 100% !important;
+    height: auto !important;
+    margin: 0 auto;
+    object-fit: contain;
+  }
+  .login-logo-top { max-height: 56px; }
+  .login-logo-main { max-height: 130px; }
+  .login-right [class~="login-logo"] { width: auto !important; }
+  .login-input-row {
+    padding: 13px 16px !important;
+    margin-bottom: 16px !important;
+    border-radius: 14px !important;
+  }
+  .login-wave { width: 200px !important; height: 107px !important; }
+  .login-de {
+    position: static !important;
+    margin-top: 20px;
+    text-align: center;
+  }
+  .login-de img { height: 36px !important; width: auto !important; display: inline-block; }
+}

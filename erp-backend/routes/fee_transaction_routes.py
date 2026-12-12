@@ -1,12 +1,40 @@
+import traceback
 from flask import Blueprint, jsonify, request
+from sqlalchemy.orm import selectinload
 from extensions import db, get_now, get_today, to_local_time
-from models import Student, StudentFee, FeePayment, Branch, FeeInstallment, Concession, ClassFeeStructure, StudentAcademicRecord, FeeType, ParameterTable
+from models import Student, StudentFee, FeePayment, Branch, FeeInstallment, Concession, ConcessionRequest, ClassFeeStructure, StudentAcademicRecord, FeeType, ParameterTable
 from helpers import token_required, require_academic_year, normalize_fee_title, assign_fee_to_student, require_editable_student, ensure_student_editable, has_global_branch_access, user_can_access_branch
 from services.sequence_service import SequenceService
+from services.fee_transaction_service import (
+    FeeTransactionError,
+    add_student_fee_locked,
+    approve_concession_request_locked,
+    assign_concession_locked,
+    assign_special_fee_locked,
+    assign_standard_fees_locked,
+    cancel_payment,
+    cancel_receipt,
+    create_concession_requests_locked,
+    create_payment,
+    delete_student_fee_locked,
+    list_concession_requests,
+    nullify_student_fees_locked,
+    reject_concession_request_locked,
+    update_receipt_instrument_metadata,
+    update_student_fee_locked,
+)
+from services.fee_calculation_service import (
+    ZERO,
+    aggregate_receipt_with_integrity,
+    compute_installment_read_view,
+    compute_student_summary_read_view,
+    quantize_money,
+    to_decimal,
+)
 from datetime import datetime, date
 from decimal import Decimal
 from sqlalchemy import func, or_, and_
-import traceback
+from sqlalchemy.orm import selectinload
 
 bp = Blueprint('fee_transaction_routes', __name__)
 
@@ -125,25 +153,50 @@ def get_fee_students(current_user):
     
     q = q.group_by(Student.student_id, StudentAcademicRecord.id) # Group by record too for safety
     rows = q.all()
-    
-    output = [
-        {
-            "student_id": s.student_id, 
-            "name": f"{s.first_name or ''} {s.last_name or ''}".strip(),
-            "fatherName": s.Fatherfirstname,
-            "fatherPhone": s.FatherPhone or s.SmsNo or s.phone,
-            "admNo": s.admission_no,
-            "branch": s.branch,
-            "class": record.class_name,
-            "section": record.section,
-            "total_fee": float(total or 0),
-            "paid_amount": float(paid or 0),
-            "due_amount": float(due or 0),
-            "concession": float(concession or 0),
-            "status": "Paid" if float(due or 0) <= 0 else "Partial" if float(paid or 0) > 0 else "Pending",
-        }
-        for s, record, total, paid, due, concession in rows
-    ]
+
+    student_ids = [s.student_id for s, *_ in rows]
+    fees_by_student = {}
+    if student_ids:
+        sf_rows = StudentFee.query.filter(
+            StudentFee.student_id.in_(student_ids),
+            StudentFee.academic_year == h_year,
+            StudentFee.is_active == True,
+        ).all()
+        for sf in sf_rows:
+            fees_by_student.setdefault(sf.student_id, []).append(sf)
+
+    output = []
+    for s, record, total, paid, due, concession in rows:
+        sf_list = fees_by_student.get(s.student_id, [])
+        inst_views = [
+            compute_installment_read_view(
+                gross_fee=sf.total_fee,
+                concession=sf.concession,
+                paid_amount=sf.paid_amount,
+                stored_due_amount=sf.due_amount,
+                stored_status=sf.status,
+            )
+            for sf in sf_list
+        ]
+        summary = compute_student_summary_read_view(inst_views)
+        output.append(
+            {
+                "student_id": s.student_id,
+                "name": f"{s.first_name or ''} {s.last_name or ''}".strip(),
+                "fatherName": s.Fatherfirstname,
+                "fatherPhone": s.FatherPhone or s.SmsNo or s.phone,
+                "admNo": s.admission_no,
+                "branch": s.branch,
+                "class": record.class_name,
+                "section": record.section,
+                "total_fee": float(total or 0),
+                "paid_amount": float(paid or 0),
+                "due_amount": float(due or 0),
+                "concession": float(concession or 0),
+                "status": "Paid" if float(due or 0) <= 0 else "Partial" if float(paid or 0) > 0 else "Pending",
+                **summary,
+            }
+        )
     
     return jsonify(output), 200
 
@@ -203,7 +256,27 @@ def get_student_fees_detail(current_user, student_id):
             return (date_key, inst_num, sf.id)
         
         sorted_fees = sorted(student_fees, key=sort_key)
-        
+
+        sf_ids_for_pending = [sf.id for sf in sorted_fees]
+        pending_conc_map = {}
+        if sf_ids_for_pending:
+            p_rows = (
+                db.session.query(
+                    ConcessionRequest.student_fee_id,
+                    func.coalesce(func.sum(ConcessionRequest.requested_amount), 0),
+                )
+                .filter(
+                    ConcessionRequest.student_fee_id.in_(sf_ids_for_pending),
+                    ConcessionRequest.status == "Pending",
+                )
+                .group_by(ConcessionRequest.student_fee_id)
+                .all()
+            )
+            pending_conc_map = {
+                int(sf_id): float(quantize_money(to_decimal(amt) or ZERO))
+                for sf_id, amt in p_rows
+            }
+
         for sf in sorted_fees:
             # Determine Title
             if sf.month == "One-Time" or (sf.fee_type and sf.fee_type.type != "Installment"):
@@ -221,7 +294,15 @@ def get_student_fees_detail(current_user, student_id):
                 due_amt = payable - paid_amt - concession
             
             is_paid = sf.status == "Paid" or (payable > 0 and paid_amt >= payable)
-            
+            read_view = compute_installment_read_view(
+                gross_fee=sf.total_fee,
+                concession=sf.concession,
+                paid_amount=sf.paid_amount,
+                stored_due_amount=sf.due_amount,
+                stored_status=sf.status,
+                legacy_paid=is_paid,
+            )
+
             installments.append({
                 "sr": sr,
                 "title": title,
@@ -230,11 +311,13 @@ def get_student_fees_detail(current_user, student_id):
                 "paidAmount": paid_amt,
                 "dueAmount": due_amt,
                 "concession": concession,
+                "pending_concession_requested": pending_conc_map.get(sf.id, 0.0),
                 "fee_type_id": sf.fee_type_id,
                 "student_fee_id": sf.id,
                 "month": sf.month,
                 "status": sf.status,
-                "due_date": sf.due_date.isoformat() if sf.due_date else None
+                "due_date": sf.due_date.isoformat() if sf.due_date else None,
+                **read_view.to_api_fields(),
             })
             sr += 1
         
@@ -317,101 +400,30 @@ def _process_fee_allocation(alloc, student, receipt_no, payment_mode, payment_da
 @token_required
 @require_editable_student
 def record_fee_payment(current_user):
-    """Record payment with proper status and due amount calculation"""
+    """Record payment atomically via Phase 2 FeeTransactionService."""
     data = request.json or {}
     student_id = data.get("student_id")
-    allocations = data.get("fee_allocations") or data.get("allocations", [])
-    payment_amount = data.get("amount_paid") or data.get("amount")
-    
-    payment_mode = data.get("payment_mode", "Cash")
-    payment_date_str = data.get("payment_date", get_today().strftime("%Y-%m-%d"))
-    transaction_id = data.get("transaction_id")
-    transaction_id_description = data.get("transaction_id_description")
-
-    try:
-        payment_date = datetime.strptime(payment_date_str, "%Y-%m-%d").date()
-    except ValueError:
-       return jsonify({"error": "Invalid date format. Use YYYY-MM-DD"}), 400
-
-    note = data.get("note", "")
-    
-    #Validation for entering fields for UPI transaction id/ description if payment mode upi or online
-
-    if payment_mode in ("UPI", "CardSwap"):
-        if not transaction_id or not str(transaction_id).strip():
-            return jsonify({
-                "error": "UPI/Card Transaction ID is required for UPI and CardSwap payments."
-            }), 400
-        if not transaction_id_description or not str(transaction_id_description).strip():
-            return jsonify({
-                "error": "UPI/Card Transaction Description is required for UPI and CardSwap payments."
-            }), 400
-
-    cheque_no = data.get("cheque_no")
-    bank_name = data.get("bank_name")
-    cheque_date_str = data.get("cheque_date")
-    cheque_date_val = None
-
-    if payment_mode == "Cheque":
-        if not cheque_no or not str(cheque_no).strip():
-            return jsonify({"error": "Cheque No is required for Cheque payments."}), 400
-        if not bank_name or not str(bank_name).strip():
-            return jsonify({"error": "Bank Name is required for Cheque payments."}), 400
-        if not cheque_date_str or not str(cheque_date_str).strip():
-            return jsonify({"error": "Cheque Date is required for Cheque payments."}), 400
-        
-        try:
-            cheque_date_val = datetime.strptime(cheque_date_str, "%Y-%m-%d").date()
-        except ValueError:
-            return jsonify({"error": "Invalid Cheque Date format. Use YYYY-MM-DD"}), 400
-
     h_year, err, code = require_academic_year()
     if err:
         return err, code
 
-    if not has_global_branch_access(current_user):
-        student = Student.query.get(student_id)
-        if not student or not user_can_access_branch(current_user, student.branch):
-            return jsonify({"error": "Unauthorized: Cannot accept fees for student from another branch"}), 403
-    
-    if not student_id or not allocations:
-        return jsonify({"error": "Student ID and Allocations are required"}), 400
-    
+    idempotency_key = (
+        request.headers.get("Idempotency-Key")
+        or request.headers.get("X-Idempotency-Key")
+        or data.get("idempotency_key")
+    )
+
     try:
-        student = Student.query.get(student_id)
-        if not student:
-            return jsonify({"error": "Student not found"}), 404
-        
-        transaction_details = ""
-        if transaction_id or transaction_id_description:
-            if parts := [p for p in (transaction_id, transaction_id_description) if p]:
-                transaction_details = " / ".join(parts)
-
-        ay_id = SequenceService.resolve_academic_year_id(h_year)
-        branch_id = SequenceService.resolve_branch_id(student.branch)
-        
-        if not ay_id:
-                return jsonify({"error": f"Academic Year {h_year} not found"}), 400
-        if not branch_id:
-                return jsonify({"error": f"Branch {student.branch} not found"}), 400
-
-        receipt_no = SequenceService.generate_receipt_number(branch_id, ay_id, include_prefix=False)
-
-        total_allocated = sum(
-            _process_fee_allocation(alloc, student, receipt_no, payment_mode, payment_date, note, transaction_details, current_user, cheque_no, bank_name, cheque_date_val)
-            for alloc in allocations
+        payload, status_code = create_payment(
+            current_user=current_user,
+            student_id=student_id,
+            academic_year=h_year,
+            data=data,
+            idempotency_key=idempotency_key,
         )
-        
-        db.session.commit()
-        
-        return jsonify({
-            "message": "Payment recorded successfully", 
-            "receipt_no": receipt_no,
-            "total_paid": str(total_allocated),
-            "collected_by_name": current_user.username,
-            "transaction_detials":transaction_details
-        }), 201
-    
+        return jsonify(payload), status_code
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
     except Exception as e:
         db.session.rollback()
         traceback.print_exc()
@@ -432,7 +444,7 @@ def get_student_payment_history(current_user, student_id):
         h_year = request.headers.get("X-Academic-Year")
         show_cancelled = request.args.get("show_cancelled", "false").lower() == "true"
         
-        query = FeePayment.query.filter_by(student_id=student_id)
+        query = FeePayment.query.options(selectinload(FeePayment.receipt_transaction)).filter_by(student_id=student_id)
 
         if not show_cancelled:
             query = query.filter(FeePayment.status == 'A')
@@ -454,112 +466,128 @@ def get_student_payment_history(current_user, student_id):
             
         payments = query.order_by(FeePayment.payment_date.desc(), FeePayment.id.desc()).all()
         
-        output = [{
-            "payment_id": p.id,
-            "receipt_no": p.receipt_no,
-            "academic_year": p.academic_year,
-            "payment_date": p.payment_date.isoformat() if p.payment_date else None,
-            "created_at": to_local_time(p.created_at).isoformat() if p.created_at else None,
-            "created_date": to_local_time(p.created_at).strftime("%Y-%m-%d") if p.created_at else "",
-            "created_time": to_local_time(p.created_at).strftime("%I:%M %p") if p.created_at else "",
-            "amount_paid": str(p.amount_paid),
-            "concession_amount": str(p.concession_amount),
-            "gross_amount": str(p.gross_amount),
-            "due_amount": str(p.due_amount),
-            "fee_type": p.fee_type,
-            "installment": p.installment_name,
-            "mode": p.payment_mode,
-            "collected_by": p.collected_by_name,
-            "status": p.status,
-            "cancel_reason": p.cancel_reason
-        } for p in payments]
+        output = []
+        for p in payments:
+            p_gross = quantize_money(to_decimal(p.gross_amount) or ZERO)
+            if getattr(p, "concession_origin_status", None) == "EXPLICIT_TXN":
+                p_pre_conc = quantize_money(to_decimal(p.pre_applied_concession_snapshot) or ZERO)
+                p_txn_conc = quantize_money(
+                    to_decimal(
+                        p.txn_concession_amount
+                        if getattr(p, "txn_concession_amount", None) is not None
+                        else p.concession_amount
+                    )
+                    or ZERO
+                )
+                calc_net = quantize_money(p_gross - p_pre_conc - p_txn_conc)
+            else:
+                p_conc = quantize_money(to_decimal(p.concession_amount) or ZERO)
+                calc_net = quantize_money(p_gross - p_conc)
+            p_net = quantize_money(to_decimal(p.net_payable) or ZERO) if p.net_payable is not None else calc_net
+            mismatch = p.net_payable is not None and abs(p_net - calc_net) > Decimal("0.01")
+            hdr = getattr(p, "receipt_transaction", None)
+            ext_ref = (
+                (hdr.external_transaction_reference or "")
+                if hdr is not None
+                else (p.TransactionDetails or "")
+            )
+            output.append({
+                "payment_id": p.id,
+                "receipt_no": p.receipt_no,
+                "receipt_transaction_id": getattr(p, "receipt_transaction_id", None),
+                "student_fee_id": getattr(p, "student_fee_id", None),
+                "academic_year": p.academic_year,
+                "payment_date": p.payment_date.isoformat() if p.payment_date else None,
+                "created_at": to_local_time(p.created_at).isoformat() if p.created_at else None,
+                "created_date": to_local_time(p.created_at).strftime("%Y-%m-%d") if p.created_at else "",
+                "created_time": to_local_time(p.created_at).strftime("%I:%M %p") if p.created_at else "",
+                "amount_paid": str(p.amount_paid),
+                "concession_amount": str(p.concession_amount),
+                "txn_concession_amount": (
+                    f"{quantize_money(to_decimal(p.txn_concession_amount)):.2f}"
+                    if getattr(p, "txn_concession_amount", None) is not None
+                    else None
+                ),
+                "prior_paid_amount": (
+                    f"{quantize_money(to_decimal(p.prior_paid_amount)):.2f}"
+                    if getattr(p, "prior_paid_amount", None) is not None
+                    else None
+                ),
+                "gross_amount": str(p.gross_amount),
+                "net_payable": f"{p_net:.2f}",
+                "legacy_snapshot_mismatch": mismatch,
+                "due_amount": str(p.due_amount),
+                "fee_type": p.fee_type,
+                "installment": p.installment_name,
+                "mode": p.payment_mode,
+                "external_transaction_reference": ext_ref,
+                "collected_by": p.collected_by_name,
+                "status": p.status,
+                "cancel_reason": p.cancel_reason
+            })
             
         return jsonify(output), 200
     except Exception as e:
         traceback.print_exc()
         return jsonify({"error": str(e)}), 500
 
+@bp.route("/api/fees/receipts/<string:receipt_no>/cancel", methods=["POST"])
+@token_required
+def cancel_receipt_route(current_user, receipt_no):
+    """Atomically cancel an entire receipt and append immutable reversals."""
+    data = request.get_json(silent=True) or {}
+    student_id = data.get("student_id") or request.args.get("student_id")
+    if student_id is not None:
+        try:
+            student_id = int(student_id)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid student_id"}), 400
+
+    branch_hint = data.get("branch") or request.args.get("branch")
+    if not has_global_branch_access(current_user):
+        branch_hint = current_user.branch
+    elif not branch_hint:
+        branch_hint = request.headers.get("X-Branch")
+
+    academic_year = (
+        data.get("academic_year")
+        or request.args.get("academic_year")
+        or request.headers.get("X-Academic-Year")
+    )
+
+    try:
+        payload = cancel_receipt(
+            current_user=current_user,
+            receipt_no=receipt_no,
+            reason=data.get("reason", ""),
+            student_id=student_id,
+            branch_hint=branch_hint,
+            academic_year=academic_year,
+        )
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
+    except Exception as e:
+        db.session.rollback()
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+
 @bp.route("/api/fees/payment/<int:payment_id>", methods=["DELETE"])
 @token_required
 def delete_fee_payment(current_user, payment_id):
-    """Cancel a payment (soft delete) and revert the fee status"""
+    """Cancel a payment atomically and recompute remaining active balances."""
+    data = request.get_json(silent=True) or {}
     try:
-        payment = FeePayment.query.get(payment_id)
-        if not payment:
-            return jsonify({"error": "Payment not found"}), 404
-            
-        try:
-            h_year = request.headers.get("X-Academic-Year")
-            if h_year:
-                ensure_student_editable(payment.student_id, h_year)
-        except Exception as e:
-            return jsonify({"error": str(e)}), 403
-            
-        # Get Reason from Body (DELETE with body)
-        data = request.get_json(silent=True) or {}
-        reason = data.get("reason")
-        
-        # If no body or reason provided, you might want to enforce it, but let's allow optional for backward compat
-        # User requested "valid reason", so let's check it.
-        if not reason:
-             return jsonify({"error": "Cancellation reason is required"}), 400
-
-        payment = FeePayment.query.get(payment_id)
-        if not payment:
-            return jsonify({"error": "Payment not found"}), 404
-        
-        if payment.status == 'I':
-            return jsonify({"error": "Payment is already cancelled"}), 400
-
-        # Permission Check
-        if not user_can_access_branch(current_user, payment.branch):
-             return jsonify({"error": "Unauthorized"}), 403
-
-        # Revert Logic
-        # Find the linked StudentFee record
-        # We match on student_id, academic_year, fee_type, and installment
-        
-        # NOTE: payment.installment_name is "One-Time" if sf.month was None or "One-Time"
-        
-        sf_query = StudentFee.query.join(FeeType).filter(
-            StudentFee.student_id == payment.student_id,
-            StudentFee.academic_year == payment.academic_year,
-            FeeType.feetype == payment.fee_type,
-            StudentFee.is_active == True
+        payload = cancel_payment(
+            current_user=current_user,
+            payment_id=payment_id,
+            reason=data.get("reason", ""),
+            academic_year=request.headers.get("X-Academic-Year"),
         )
-        
-        if payment.installment_name == "One-Time":
-             sf_query = sf_query.filter(or_(StudentFee.month == "One-Time", StudentFee.month.is_(None)))
-        else:
-             sf_query = sf_query.filter(StudentFee.month == payment.installment_name)
-             
-        if sf := sf_query.first():
-            # Revert amounts
-            sf.paid_amount = (sf.paid_amount or Decimal(0)) - payment.amount_paid
-            sf.concession = (sf.concession or Decimal(0)) - (payment.concession_amount or Decimal(0))
-            
-            # Recalculate due
-            total = sf.total_fee or Decimal(0)
-            paid_plus_concession = sf.paid_amount + sf.concession
-            sf.due_amount = max(Decimal(0), total - paid_plus_concession)
-            
-            # Update Status
-            if sf.due_amount <= 0 and total > 0:
-                 sf.status = "Paid"
-            elif sf.paid_amount > 0:
-                 sf.status = "Partial"
-            else:
-                 sf.status = "Pending"
-        
-        # Soft Delete (Cancel)
-        payment.status = 'I'
-        payment.cancel_reason = reason
-        # We do NOT decrement sequence here. Sequence continues.
-        
-        db.session.commit()
-        
-        return jsonify({"message": "Payment cancelled and fee status reverted"}), 200
-
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
     except Exception as e:
         db.session.rollback()
         traceback.print_exc()
@@ -568,97 +596,17 @@ def delete_fee_payment(current_user, payment_id):
 @bp.route("/api/fees/assign-special", methods=["POST"])
 @token_required
 def assign_special_fee(current_user):
-    """
-    Assign special fees to multiple students.
-    Prevents duplicate assignment of the same Fee Type for the same Academic Year.
-    """
+    """Assign special fees deterministically with locked records."""
     data = request.json or {}
-    student_ids = data.get("student_ids", [])
-    fee_assignments = data.get("fee_assignments", [])
-
-    if not student_ids or not fee_assignments:
-        return jsonify({"error": "Missing students or fee assignments"}), 400
-
-    assigned_count = 0
-    skipped_count = 0
-    errors = []
-
     try:
-        # Fetch all students to verify branch access (if not Admin)
-        students = Student.query.filter(Student.student_id.in_(student_ids)).all()
-        student_map = {s.student_id: s for s in students}
-
-        # Validate Access
-        if not has_global_branch_access(current_user):
-            if unauthorized_ids := [sid for sid, s in student_map.items() if not user_can_access_branch(current_user, s.branch)]:
-                return jsonify({"error": "Unauthorized access to some students"}), 403
-
-        # Process Assignments
-        for s_id in student_ids:
-            student = student_map.get(s_id)
-            if not student:
-                continue
-
-            for fa in fee_assignments:
-                fee_type_id = fa.get("fee_type_id")
-                amount = fa.get("amount")
-                academic_year = fa.get("academic_year")
-
-                if not fee_type_id or amount is None or not academic_year:
-                    continue
-                    
-                try:
-                    frompers = __import__("helpers")
-                    frompers.ensure_student_editable(s_id, academic_year)
-                except Exception:
-                    skipped_count += 1
-                    continue
-
-                # Fetch Fee Type for details
-                fee_type = FeeType.query.get(fee_type_id)
-                if not fee_type:
-                    continue
-                
-                # DUPLICATE CHECK
-                # Check if this student already has this Fee Type assigned for this Academic Year
-                # We check regular fees (month specified) and special fees (month is None or "One-Time")
-                # Since this is "Special Fee", we assume it's One-Time or generic.
-                
-                # Check existing using fee_type_id and academic_year
-                existing_fee = StudentFee.query.filter_by(
-                    student_id=s_id,
-                    fee_type_id=fee_type_id,
-                    academic_year=academic_year,
-                    is_active=True
-                ).first()
-
-                if existing_fee:
-                    skipped_count += 1
-                    continue
-                
-                # Create Student Fee Record
-                new_fee = StudentFee(
-                    student_id=s_id,
-                    fee_type_id=fee_type_id,
-                    total_fee=amount,
-                    due_amount=amount,
-                    paid_amount=0,
-                    concession=0,
-                    status="Pending",
-                    academic_year=academic_year,
-                    month="One-Time" # Special fees are usually one-time
-                )
-                db.session.add(new_fee)
-                assigned_count += 1
-        
-        db.session.commit()
-        
-        return jsonify({
-            "message": "Fee assignment process completed",
-            "assigned_count": assigned_count,
-            "skipped_count": skipped_count
-        }), 201
-
+        payload = assign_special_fee_locked(
+            current_user=current_user,
+            student_ids=data.get("student_ids", []),
+            fee_assignments=data.get("fee_assignments", []),
+        )
+        return jsonify(payload), 201
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
     except Exception as e:
         db.session.rollback()
         traceback.print_exc()
@@ -669,41 +617,20 @@ def assign_special_fee(current_user):
 @token_required
 @require_editable_student
 def add_student_fee(current_user):
-    """Manually add a fee record to a student"""
+    """Manually add a fee record to a student."""
     data = request.json or {}
-    student_id = data.get("student_id")
-    fee_type_id = data.get("fee_type_id")
-    amount = data.get("amount")
-    month = data.get("month", "One-Time")
-    
-    if not student_id or not fee_type_id or amount is None:
-        return jsonify({"error": "Missing required fields"}), 400
-        
     try:
-        student = Student.query.get(student_id)
-        if not student:
-            return jsonify({"error": "Student not found"}), 404
-            
-        if not user_can_access_branch(current_user, student.branch):
-             return jsonify({"error": "Unauthorized"}), 403
-             
-        # Create Fee
-        new_fee = StudentFee(
-            student_id=student_id,
-            fee_type_id=fee_type_id,
-            total_fee=amount,
-            due_amount=amount,
-            paid_amount=0,
-            concession=0,
-            status="Pending",
-            academic_year=student.academic_year,
-            month=month
+        payload = add_student_fee_locked(
+            current_user=current_user,
+            student_id=data.get("student_id"),
+            fee_type_id=data.get("fee_type_id"),
+            amount=data.get("amount"),
+            month=data.get("month", "One-Time"),
+            academic_year=request.headers.get("X-Academic-Year") or data.get("academic_year"),
         )
-        db.session.add(new_fee)
-        db.session.commit()
-        
-        return jsonify({"message": "Fee added successfully"}), 201
-        
+        return jsonify(payload), 201
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
     except Exception as e:
         db.session.rollback()
         traceback.print_exc()
@@ -713,55 +640,19 @@ def add_student_fee(current_user):
 @bp.route("/api/fees/student-fee/<int:fee_id>", methods=["PUT"])
 @token_required
 def update_student_fee(current_user, fee_id):
-    """Update fee amount and concession"""
+    """Update fee amount and concession under row-level locks."""
     data = request.json or {}
-    total_fee = data.get("total_fee")
-    concession = data.get("concession")
-    
-    if total_fee is None or concession is None:
-        return jsonify({"error": "Total Fee and Concession are required"}), 400
-        
     try:
-        sf = StudentFee.query.get(fee_id)
-        
-        if sf:
-            try:
-                h_year = request.headers.get("X-Academic-Year")
-                if h_year:
-                    ensure_student_editable(sf.student_id, h_year)
-            except Exception as e:
-                return jsonify({"error": str(e)}), 403
-        if not sf or not sf.is_active:
-             return jsonify({"error": "Fee record not found"}), 404
-             
-        # Check permissions
-        student = Student.query.get(sf.student_id)
-        if not user_can_access_branch(current_user, student.branch):
-             return jsonify({"error": "Unauthorized"}), 403
-             
-        # Validation
-        paid = sf.paid_amount or Decimal(0)
-        new_total = Decimal(str(total_fee))
-        new_concession = Decimal(str(concession))
-        
-        sf.total_fee = new_total
-        sf.concession = new_concession
-        
-        # Recalculate Logic
-        # Due = Total - (Paid + Concession)
-        due = new_total - (paid + new_concession)
-        sf.due_amount = max(Decimal(0), due)
-        
-        if sf.due_amount <= 0:
-            sf.status = "Paid"
-        elif paid > 0:
-            sf.status = "Partial"
-        else:
-            sf.status = "Pending"
-            
-        db.session.commit()
-        return jsonify({"message": "Fee updated successfully"}), 200
-        
+        payload = update_student_fee_locked(
+            current_user=current_user,
+            fee_id=fee_id,
+            academic_year=request.headers.get("X-Academic-Year") or data.get("academic_year"),
+            total_fee=data.get("total_fee"),
+            concession=data.get("concession"),
+        )
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
     except Exception as e:
         db.session.rollback()
         traceback.print_exc()
@@ -771,35 +662,16 @@ def update_student_fee(current_user, fee_id):
 @bp.route("/api/fees/student-fee/<int:fee_id>", methods=["DELETE"])
 @token_required
 def delete_student_fee(current_user, fee_id):
-    """Delete a student fee record"""
+    """Soft-delete a student fee record under row-level locks."""
     try:
-        sf = StudentFee.query.get(fee_id)
-        
-        if sf:
-            try:
-                h_year = request.headers.get("X-Academic-Year")
-                if h_year:
-                    ensure_student_editable(sf.student_id, h_year)
-            except Exception as e:
-                return jsonify({"error": str(e)}), 403
-        if not sf:
-             return jsonify({"error": "Fee record not found"}), 404
-             
-        # Check permissions
-        student = Student.query.get(sf.student_id)
-        if not user_can_access_branch(current_user, student.branch):
-             return jsonify({"error": "Unauthorized"}), 403
-             
-        if sf.paid_amount and sf.paid_amount > 0:
-            return jsonify({"error": "Cannot delete fee that has payments collected. Please delete payments first."}), 400
-            
-        sf.is_active = False
-        sf.deleted_at = get_now()
-        sf.deleted_by = current_user.user_id
-
-        db.session.commit()        
-        return jsonify({"message": "Fee deleted successfully"}), 200
-        
+        payload = delete_student_fee_locked(
+            current_user=current_user,
+            fee_id=fee_id,
+            academic_year=request.headers.get("X-Academic-Year"),
+        )
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
     except Exception as e:
         db.session.rollback()
         traceback.print_exc()
@@ -846,37 +718,20 @@ def _get_concession_rule_map(concession_title, academic_year, student_branch):
 @bp.route("/api/fees/assign-concession", methods=["POST"])
 @token_required
 def assign_concession(current_user):
-    """Assign concession to multiple student installments"""
+    """Assign concession to multiple student installments under row locks."""
     data = request.json or {}
-    student_id = data.get("student_id")
-    concession_title = data.get("concession_title")
-    academic_year = data.get("academic_year")
-    installments = data.get("installments", []) # List of student_fee_ids need to be string or int
-    
-    if not student_id or not concession_title or not installments:
-        return jsonify({"error": "Missing required fields"}), 400
-        
+    academic_year = data.get("academic_year") or request.headers.get("X-Academic-Year")
     try:
-        # 1. Fetch Student
-        student = Student.query.get(student_id)
-        if not student:
-            return jsonify({"error": "Student not found"}), 404
-            
-        if current_user.role not in ('Admin', 'Director') and current_user.branch != 'All' and student.branch != current_user.branch:
-             return jsonify({"error": "Unauthorized"}), 403
-             
-        # 2. Fetch Concession Template (All items for this title)
-        rule_map = _get_concession_rule_map(concession_title, academic_year, student.branch)
-                
-        if not rule_map:
-             return jsonify({"error": "No Concession Rules found for this title/year/branch"}), 404
-             
-        # 3. Process Installments
-        updated_count = sum(_apply_concession_to_sf(fee_id, student_id, rule_map) for fee_id in installments)
-                
-        db.session.commit()
-        return jsonify({"message": f"Concession assigned to {updated_count} installments"}), 200
-        
+        payload = assign_concession_locked(
+            current_user=current_user,
+            student_id=data.get("student_id"),
+            concession_title=data.get("concession_title"),
+            academic_year=academic_year,
+            installments=data.get("installments", []),
+        )
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
     except Exception as e:
         db.session.rollback()
         traceback.print_exc()
@@ -961,41 +816,19 @@ def assign_fee_type(current_user):
 @bp.route("/api/fees/nullify/<int:student_id>", methods=["POST"])
 @token_required
 def nullify_student_fees(current_user, student_id):
-    """Zero out all unpaid (paid_amount == 0) fee installments for a student."""
+    """Zero out all unpaid (paid_amount == 0) fee installments for a student under locks."""
     try:
         h_year, err, code = require_academic_year()
         if err:
             return err, code
-
-        # Permission check
-        student = Student.query.get(student_id)
-        if not student:
-            return jsonify({"error": "Student not found"}), 404
-
-        if current_user.role not in ('Admin', 'Director') and current_user.branch != 'All' and student.branch != current_user.branch:
-            return jsonify({"error": "Unauthorized"}), 403
-
-        # Fetch all active, unpaid installments for this student in this academic year
-        unpaid_fees = StudentFee.query.filter(
-            StudentFee.student_id == student_id,
-            StudentFee.academic_year == h_year,
-            StudentFee.is_active == True,
-            StudentFee.paid_amount == 0
-        ).all()
-
-        if not unpaid_fees:
-            return jsonify({"message": "No unpaid fee installments found to nullify", "nullified": 0}), 200
-
-        count = 0
-        for sf in unpaid_fees:
-            sf.is_active = False
-            sf.deleted_at = datetime.now()
-            sf.deleted_by = current_user.user_id
-            count += 1
-
-        db.session.commit()
-        return jsonify({"message": f"Fee structure nullified successfully. {count} installment(s) zeroed out.", "nullified": count}), 200
-
+        payload = nullify_student_fees_locked(
+            current_user=current_user,
+            student_id=student_id,
+            academic_year=h_year,
+        )
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
     except Exception as e:
         db.session.rollback()
         traceback.print_exc()
@@ -1005,28 +838,19 @@ def nullify_student_fees(current_user, student_id):
 @bp.route("/api/fees/student/<int:student_id>/assign-standard", methods=["POST"])
 @token_required
 def assign_standard_fees(current_user, student_id):
-    """Assign standard class fees to a student."""
+    """Assign standard class fees to a student under locks."""
     try:
         h_year, err, code = require_academic_year()
         if err:
             return err, code
-
-        student = Student.query.get(student_id)
-        if not student:
-            return jsonify({"error": "Student not found"}), 404
-
-        if current_user.role not in ('Admin', 'Director') and current_user.branch != 'All' and student.branch != current_user.branch:
-            return jsonify({"error": "Unauthorized"}), 403
-
-        from helpers import auto_enroll_student_fee
-        # Call auto_enroll_student_fee which automatically assigns ClassFeeStructure skipping already existing fee_types
-        # We pass is_student_new=False so that fees strictly targetting "new admissions" are skipped unless intended.
-        # This matches the requirement of assigning standard types like tuition fee.
-        auto_enroll_student_fee(student_id, student.clazz, h_year, is_student_new=False)
-        db.session.commit()
-
-        return jsonify({"message": "Standard fees assigned successfully."}), 200
-
+        payload = assign_standard_fees_locked(
+            current_user=current_user,
+            student_id=student_id,
+            academic_year=h_year,
+        )
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
     except Exception as e:
         db.session.rollback()
         traceback.print_exc()
@@ -1138,8 +962,10 @@ def get_student_receipts(current_user, student_id):
 
         # Group by receipt_no
         grouped = {}
+        grouped_rows = {}
         for p in payments:
             rno = p.receipt_no
+            grouped_rows.setdefault(rno, []).append(p)
             if rno not in grouped:
                 grouped[rno] = {
                     "receipt_no": rno,
@@ -1158,6 +984,8 @@ def get_student_receipts(current_user, student_id):
                     "created_time": to_local_time(p.created_at).strftime("%I:%M %p") if p.created_at else "",
                     "mode": p.payment_mode,
                     "transaction_id": p.TransactionDetails or "",
+                    "external_transaction_reference": p.TransactionDetails or "",
+                    "receipt_transaction_id": getattr(p, "receipt_transaction_id", None),
                     "cheque_no": p.cheque_no or "",
                     "bank_name": p.bank_name or "",
                     "cheque_date": p.cheque_date.strftime("%d-%m-%Y") if p.cheque_date else "",
@@ -1193,10 +1021,39 @@ def get_student_receipts(current_user, student_id):
                 label = p.installment_name
             g["_fee_types"].add(label)
 
+        sf_query = StudentFee.query.options(selectinload(StudentFee.fee_type)).filter(
+            StudentFee.student_id == student_id,
+            StudentFee.is_active == True,
+        )
+        if h_year:
+            sf_query = sf_query.filter(StudentFee.academic_year == h_year)
+        student_fees = sf_query.all()
+
         receipts = []
         for rno, g in grouped.items():
             g["fee_type_str"] = ", ".join(sorted(g["_fee_types"]))
             del g["_fee_types"]
+            integrity = aggregate_receipt_with_integrity(
+                grouped_rows[rno],
+                all_student_active_payments=payments,
+                student_fees=student_fees,
+            )
+            g["consolidated_gross_amount"] = integrity["consolidated_gross_amount"]
+            g["consolidated_concession"] = integrity["consolidated_concession"]
+            g["consolidated_net_payable"] = integrity["consolidated_net_payable"]
+            g["consolidated_due_amount"] = integrity["consolidated_due_amount"]
+            g["has_obligation_snapshot_conflict"] = integrity["has_obligation_snapshot_conflict"]
+            g["obligation_conflict_reasons"] = integrity["obligation_conflict_reasons"]
+            g["previously_paid"] = integrity["previously_paid"]
+            g["cumulative_paid"] = integrity["cumulative_paid"]
+            g["is_prior_paid_estimated"] = integrity["is_prior_paid_estimated"]
+            g["prior_paid_estimation_method"] = integrity["prior_paid_estimation_method"]
+            g["has_ambiguous_installment_match"] = integrity["has_ambiguous_installment_match"]
+            g["has_duplicate_installment_lines_in_receipt"] = integrity[
+                "has_duplicate_installment_lines_in_receipt"
+            ]
+            g["receipt_transaction_id"] = integrity.get("receipt_transaction_id")
+            g["external_transaction_reference"] = integrity.get("external_transaction_reference") or g.get("transaction_id")
             receipts.append(g)
 
         receipts.sort(key=lambda x: x.get("date") or "", reverse=True)
@@ -1211,140 +1068,241 @@ def get_student_receipts(current_user, student_id):
 @bp.route("/api/reports/fees/receipt/<string:receipt_no>", methods=["PUT"])
 @token_required
 def update_receipt_details(current_user, receipt_no):
-    """Update editable fields of a receipt (Admin only)."""
+    """Update instrument metadata of a receipt atomically under remittance & cash locks."""
+    data = request.json or {}
+    raw_student_id = data.get("student_id")
+    if raw_student_id is None:
+        raw_student_id = request.args.get("student_id")
+    if raw_student_id is not None and str(raw_student_id).strip() != "":
+        try:
+            target_student_id = int(raw_student_id)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid student_id"}), 400
+    else:
+        target_student_id = None
+
+    target_adm_no = data.get("admission_no") or request.args.get("admission_no")
+    target_year = data.get("academic_year") or request.args.get("academic_year") or request.headers.get("X-Academic-Year")
+    if not has_global_branch_access(current_user):
+        target_branch = current_user.branch
+    else:
+        target_branch = data.get("branch") or request.args.get("branch") or request.headers.get("X-Branch")
+
     try:
-        # ADMIN ONLY
-        if current_user.role not in ('Admin', 'Director'):
-            return jsonify({"error": "Only Admin can edit receipt details"}), 403
+        payload = update_receipt_instrument_metadata(
+            current_user=current_user,
+            receipt_no=receipt_no,
+            data=data,
+            student_id=target_student_id,
+            admission_no=target_adm_no,
+            branch_hint=target_branch,
+            academic_year=target_year,
+        )
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
+    except Exception as e:
+        db.session.rollback()
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
 
-        data = request.json or {}
 
-        # 1. Scoping parameters: student_id, branch, academic_year
-        target_student_id = data.get("student_id") or request.args.get("student_id")
-        target_adm_no = data.get("admission_no") or request.args.get("admission_no")
-        target_year = data.get("academic_year") or request.args.get("academic_year") or request.headers.get("X-Academic-Year")
+@bp.route("/api/fees/reconciliation/adjustments", methods=["GET"])
+@token_required
+def get_reconciliation_adjustments(current_user):
+    """List Gate 2D maker-checker reconciliation adjustment records."""
+    from services.fee_reconciliation_service import list_student_fee_adjustments
 
-        # Branch determination
-        if not has_global_branch_access(current_user):
-            target_branch = current_user.branch
-        else:
-            target_branch = data.get("branch") or request.args.get("branch") or request.headers.get("X-Branch")
+    sf_id_raw = request.args.get("student_fee_id")
+    student_id_raw = request.args.get("student_id")
+    status = request.args.get("approval_status")
+    sf_id = None
+    if sf_id_raw is not None and str(sf_id_raw).strip() != "":
+        try:
+            sf_id = int(sf_id_raw)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid student_fee_id"}), 400
+    student_id = None
+    if student_id_raw is not None and str(student_id_raw).strip() != "":
+        try:
+            student_id = int(student_id_raw)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid student_id"}), 400
+    try:
+        items = list_student_fee_adjustments(
+            current_user=current_user,
+            student_fee_id=sf_id,
+            student_id=student_id,
+            approval_status=status,
+        )
+        return jsonify({"adjustments": items}), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
 
-        # Base query
-        query = FeePayment.query.filter(FeePayment.receipt_no == receipt_no, FeePayment.status == 'A')
 
-        # Student filter
-        if target_student_id:
-            try:
-                query = query.filter(FeePayment.student_id == int(target_student_id))
-            except (ValueError, TypeError):
-                pass
-        elif target_adm_no:
-            matched_student = Student.query.filter_by(admission_no=target_adm_no).first()
-            if matched_student:
-                query = query.filter(FeePayment.student_id == matched_student.student_id)
+@bp.route("/api/fees/reconciliation/adjustments", methods=["POST"])
+@token_required
+def create_reconciliation_adjustment(current_user):
+    """Propose a maker-checker reconciliation adjustment (PROPOSED only)."""
+    from services.fee_reconciliation_service import propose_student_fee_adjustment
 
-        # Branch filter
-        if target_branch and target_branch not in ('All', 'All Branches', 'AllBranches', 'All Locations', 'all', 'all branches'):
-            clean_b = target_branch.replace("MS HifzAcademy", "").replace("MS Education Academy", "").strip()
-            query = query.filter(
-                or_(
-                    FeePayment.branch == target_branch,
-                    FeePayment.branch == clean_b,
-                    FeePayment.branch == f"MS HifzAcademy {clean_b}",
-                    FeePayment.branch.ilike(f"% {clean_b}%")
-                )
-            )
+    data = request.json or {}
+    try:
+        payload, status_code = propose_student_fee_adjustment(
+            current_user=current_user,
+            data=data,
+        )
+        return jsonify(payload), status_code
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
+    except Exception as e:
+        db.session.rollback()
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
 
-        # Academic year filter
-        if target_year and target_year not in ('All', 'All Years', 'all'):
-            query = query.filter(FeePayment.academic_year == target_year)
 
-        payments = query.all()
-        if not payments:
-            return jsonify({"error": "Receipt not found or already cancelled"}), 404
+@bp.route("/api/fees/reconciliation/adjustments/<int:adjustment_id>/approve", methods=["POST"])
+@token_required
+def approve_reconciliation_adjustment(current_user, adjustment_id):
+    """Approve a proposed reconciliation adjustment (distinct approver required)."""
+    from services.fee_reconciliation_service import approve_student_fee_adjustment
 
-        # Safety Collision Guard: ensure we NEVER accidentally update across multiple students or branches
-        distinct_students = set(p.student_id for p in payments)
-        distinct_branches = set(p.branch for p in payments)
-        if len(distinct_students) > 1 or len(distinct_branches) > 1:
-            return jsonify({
-                "error": f"Ambiguous receipt update: receipt no '{receipt_no}' exists in multiple branches/students. Please specify branch and student ID."
-            }), 400
+    try:
+        payload = approve_student_fee_adjustment(
+            current_user=current_user,
+            adjustment_id=adjustment_id,
+        )
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
+    except Exception as e:
+        db.session.rollback()
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
 
-        new_mode = data.get("mode")
-        new_date_str = data.get("date")
-        new_txn = data.get("transaction_id", "")
-        new_cheque_no = data.get("cheque_no", "")
-        new_bank_name = data.get("bank_name", "")
-        new_cheque_date_str = data.get("cheque_date", "")
 
-        if not new_mode:
-            return jsonify({"error": "Payment mode is required"}), 400
+@bp.route("/api/fees/reconciliation/adjustments/<int:adjustment_id>/reject", methods=["POST"])
+@token_required
+def reject_reconciliation_adjustment(current_user, adjustment_id):
+    """Reject a proposed reconciliation adjustment."""
+    from services.fee_reconciliation_service import reject_student_fee_adjustment
 
-        # Parse date (handle both YYYY-MM-DD and DD-MM-YYYY)
-        new_date = None
-        if new_date_str:
-            try:
-                parts = new_date_str.split("-")
-                if len(parts[0]) == 4:
-                    new_date = datetime.strptime(new_date_str, "%Y-%m-%d").date()
-                else:
-                    new_date = datetime.strptime(new_date_str, "%d-%m-%Y").date()
-            except ValueError:
-                return jsonify({"error": "Invalid date format. Use YYYY-MM-DD"}), 400
+    data = request.json or {}
+    try:
+        payload = reject_student_fee_adjustment(
+            current_user=current_user,
+            adjustment_id=adjustment_id,
+            rejection_reason=data.get("rejection_reason") or data.get("reason") or "",
+        )
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
+    except Exception as e:
+        db.session.rollback()
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
 
-        new_cheque_date = None
-        if new_cheque_date_str:
-            try:
-                parts = new_cheque_date_str.split("-")
-                if len(parts[0]) == 4:
-                    new_cheque_date = datetime.strptime(new_cheque_date_str, "%Y-%m-%d").date()
-                else:
-                    new_cheque_date = datetime.strptime(new_cheque_date_str, "%d-%m-%Y").date()
-            except ValueError:
-                return jsonify({"error": "Invalid cheque date format"}), 400
 
-        # Mode validation
-        if new_mode == "Cheque":
-            if not new_cheque_no or not new_bank_name or not new_cheque_date:
-                return jsonify({"error": "Cheque No, Bank Name, and Cheque Date are required for Cheque mode"}), 400
-        elif new_mode in ("UPI", "CardSwap", "Card", "Bank Transfer"):
-            if not new_txn or not str(new_txn).strip():
-                return jsonify({"error": f"Transaction ID is required for {new_mode} mode"}), 400
+@bp.route("/api/concessions/requests", methods=["GET"])
+@token_required
+def get_concession_requests(current_user):
+    """List student concession requests (Pending/Approved/Rejected/All)."""
+    status = request.args.get("status", "Pending")
+    branch_hint = request.args.get("branch") or request.headers.get("X-Branch")
+    academic_year = request.args.get("academic_year") or request.headers.get("X-Academic-Year")
+    student_id_raw = request.args.get("student_id")
+    search = request.args.get("search")
+    student_id = None
+    if student_id_raw:
+        try:
+            student_id = int(student_id_raw)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid student_id"}), 400
+    try:
+        items = list_concession_requests(
+            current_user=current_user,
+            status=status,
+            branch_hint=branch_hint,
+            academic_year=academic_year,
+            student_id=student_id,
+            search=search,
+        )
+        return jsonify({"requests": items}), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
 
-        # Update all line items
-        for p in payments:
-            p.payment_mode = new_mode
-            if new_date:
-                p.payment_date = new_date
-                p.payment_month = new_date.month
-                p.payment_year = new_date.year
 
-            if new_mode == "Cheque":
-                p.cheque_no = new_cheque_no
-                p.bank_name = new_bank_name
-                p.cheque_date = new_cheque_date
-                p.TransactionDetails = ""
-            elif new_mode == "Cash":
-                p.TransactionDetails = ""
-                p.cheque_no = None
-                p.bank_name = None
-                p.cheque_date = None
-            else:
-                p.TransactionDetails = new_txn
-                p.cheque_no = None
-                p.bank_name = None
-                p.cheque_date = None
+@bp.route("/api/concessions/requests", methods=["POST"])
+@token_required
+def raise_concession_requests(current_user):
+    """Raise one or more student concession approval requests without mutating StudentFee."""
+    data = request.json or {}
+    h_year = data.get("academic_year") or request.headers.get("X-Academic-Year")
+    if not h_year:
+        yr_val, err, code = require_academic_year()
+        if err:
+            return err, code
+        h_year = yr_val
+    try:
+        payload, status_code = create_concession_requests_locked(
+            current_user=current_user,
+            student_id=data.get("student_id"),
+            concession_title=data.get("concession_title", ""),
+            academic_year=h_year,
+            items=data.get("items", []),
+            remarks=data.get("remarks", ""),
+            student_document_id=data.get("student_document_id"),
+        )
+        return jsonify(payload), status_code
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
+    except Exception as e:
+        db.session.rollback()
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
 
-        db.session.commit()
 
-        return jsonify({
-            "message": "Receipt updated successfully",
-            "receipt_no": receipt_no,
-            "updated_rows": len(payments)
-        }), 200
+@bp.route("/api/concessions/requests/<int:request_id>/approve", methods=["POST"])
+@token_required
+def approve_concession_request_route(current_user, request_id):
+    """Admin/Director approves a pending concession request and updates StudentFee."""
+    data = request.get_json(silent=True) or {}
+    try:
+        payload = approve_concession_request_locked(
+            current_user=current_user,
+            request_id=request_id,
+            approved_amount=data.get("approved_amount"),
+            remarks=data.get("remarks"),
+        )
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
+    except Exception as e:
+        db.session.rollback()
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
 
+
+@bp.route("/api/concessions/requests/<int:request_id>/reject", methods=["POST"])
+@token_required
+def reject_concession_request_route(current_user, request_id):
+    """Admin/Director rejects a pending concession request."""
+    data = request.get_json(silent=True) or {}
+    try:
+        payload = reject_concession_request_locked(
+            current_user=current_user,
+            request_id=request_id,
+            rejection_reason=data.get("rejection_reason") or data.get("reason") or "",
+        )
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
     except Exception as e:
         db.session.rollback()
         traceback.print_exc()

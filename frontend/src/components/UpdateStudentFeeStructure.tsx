@@ -1,20 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import api from '../api';
 import { PencilIcon, TrashIcon, RefreshIcon } from './icons';
+import type { InstallmentReadView } from '../types/fee';
+import { formatCurrencyINR, getInstallmentBadge, getInstallmentView } from '../utils/feeCalculations';
 
-interface FeeInstallment {
-    sr: number;
-    student_fee_id: number;
-    title: string;
-    payable: number;
-    paid: boolean;
-    paidAmount: number;
-    dueAmount: number;
-    concession: number;
-    month: string;
-    status: string;
-    fee_type_id: number;
-}
+type FeeInstallment = InstallmentReadView;
 
 interface Student {
     student_id: number;
@@ -325,40 +315,59 @@ const InstallmentCard: React.FC<{
     onEdit: () => void;
     onDelete: () => void;
 }> = ({ installment, onEdit, onDelete }) => {
-    const isPaid = installment.status === 'Paid';
-    const isPartial = installment.status === 'Partial';
+    const view = getInstallmentView(installment);
+    const badge = getInstallmentBadge(installment);
+    const isPaid = view.isSettled;
+    const isPartial = !view.isSettled && view.isPaidInCash;
 
     // Status Badge Color
-    const badgeColor = isPaid
-        ? 'bg-green-600 text-white'
-        : isPartial
-            ? 'bg-orange-500 text-white'
-            : 'bg-orange-500 text-white'; // Image shows orange for Unpaid too
+    const badgeColor = view.hasBalanceDiscrepancy
+        ? 'bg-red-600 text-white'
+        : isPaid
+            ? 'bg-green-600 text-white'
+            : isPartial
+                ? 'bg-orange-500 text-white'
+                : 'bg-orange-500 text-white';
 
     // Card Header Color
-    const headerColor = isPaid ? 'bg-green-50' : 'bg-orange-50';
+    const headerColor = view.hasBalanceDiscrepancy
+        ? 'bg-red-50'
+        : isPaid
+            ? 'bg-green-50'
+            : 'bg-orange-50';
+
+    const netDisplay = view.netPayable ?? Math.max(0, view.grossFee - view.concession);
 
     return (
         <div className="bg-white rounded shadow-sm border border-gray-200 overflow-hidden">
             <div className={`px-4 py-2 flex justify-between items-center ${headerColor}`}>
                 <span className="font-semibold text-gray-700 text-sm">{installment.title}</span>
-                <span className={`text-xs px-2 py-0.5 rounded ${badgeColor}`}>{installment.status}</span>
+                <span className={`text-xs px-2 py-0.5 rounded ${badgeColor}`}>{badge.label}</span>
             </div>
             <div className="p-4">
                 <div className="flex justify-between items-center mb-1">
-                    <span className="text-sm font-medium text-gray-600">Tuition Fee</span>
-                    <span className="text-sm font-bold text-gray-800">{installment.payable}</span>
+                    <span className="text-sm font-medium text-gray-600">Gross Fee</span>
+                    <span className="text-sm font-bold text-gray-800">{formatCurrencyINR(view.grossFee)}</span>
                 </div>
 
-                {/* Calculation view matching screenshot: 3500 - 250 = 3250 */}
-                <div className="text-xs text-gray-500 text-right mb-2">
-                    {installment.payable} - {installment.concession} = {installment.payable - installment.concession}
+                <div className="text-xs text-gray-500 text-right mb-1">
+                    {view.grossFee} - {view.concession} = {netDisplay} (Net Payable)
                 </div>
+
+                <div className="text-xs text-gray-500 text-right mb-2">
+                    Paid: {formatCurrencyINR(view.paidAmount)} | Due: {formatCurrencyINR(view.calculatedDue)}
+                </div>
+
+                {view.hasAnyAnomaly && (
+                    <div className="mb-2 rounded bg-amber-50 border border-amber-200 px-2 py-1 text-[11px] text-amber-800">
+                        Anomaly flagged (Stored due: {formatCurrencyINR(installment.dueAmount)})
+                    </div>
+                )}
 
                 <div className="border-t pt-2 flex justify-between items-center">
-                    <span className="text-xs text-gray-400">Total</span>
+                    <span className="text-xs text-gray-400">Net Payable</span>
                     <span className="font-bold text-gray-800">
-                        ₹ {installment.payable - installment.concession}
+                        {formatCurrencyINR(netDisplay)}
                     </span>
                 </div>
 

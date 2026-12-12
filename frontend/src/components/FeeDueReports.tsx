@@ -186,9 +186,9 @@ const FeeDueReports: React.FC = () => {
     const uniqueInstallmentTitles = Array.from(new Set(availableInstallments.map(i => i.title).filter(Boolean)));
     const hasInstallments = selectedFeeType === 'All' || uniqueInstallmentTitles.length > 0;
 
-    const totalFee = data.reduce((sum, s) => sum + (s.total_fee || 0), 0);
-    const totalDue = data.reduce((sum, s) => sum + (s.due_amount || 0), 0);
-    const totalPaid = data.reduce((sum, s) => sum + (s.paid_amount || 0), 0);
+    const totalFee = data.reduce((sum, s) => sum + (s.gross_fee ?? s.total_fee ?? 0), 0);
+    const totalDue = data.reduce((sum, s) => sum + (s.calculated_due_amount ?? s.due_amount ?? 0), 0);
+    const totalPaid = data.reduce((sum, s) => sum + (s.paid_amount ?? 0), 0);
 
     const downloadExcel = () => {
         if (!data.length) return;
@@ -199,9 +199,11 @@ const FeeDueReports: React.FC = () => {
             Branch: formatReportBranch(s.branch),
             FatherName: s.father_name || '-',
             FatherMobile: s.father_mobile || '-',
-            TotalFee: s.total_fee,
-            PaidAmount: s.paid_amount,
-            DueAmount: s.due_amount,
+            TotalFee: s.gross_fee ?? s.total_fee ?? 0,
+            Concession: s.concession ?? 0,
+            NetPayable: s.net_payable ?? s.total_fee ?? 0,
+            PaidAmount: s.paid_amount ?? 0,
+            DueAmount: s.calculated_due_amount ?? s.due_amount ?? 0,
             FeeType: s.fee_type,
             Installment: s.installment
         }));
@@ -234,9 +236,9 @@ const FeeDueReports: React.FC = () => {
             s.father_mobile || '-',
             s.fee_type || '-',
             s.installment || '-',
-            s.total_fee,
-            s.paid_amount,
-            s.due_amount
+            s.gross_fee ?? s.total_fee ?? 0,
+            s.paid_amount ?? 0,
+            s.calculated_due_amount ?? s.due_amount ?? 0
         ]));
 
         autoTable(doc, {
@@ -407,12 +409,12 @@ const FeeDueReports: React.FC = () => {
                                                     <td className="px-4 py-3">{s.class} {s.section}</td>
                                                     <td className="px-4 py-3">{s.fee_type}</td>
                                                     <td className="px-4 py-3">{s.installment}</td>
-                                                    <td className="px-4 py-3 text-right">₹{s.total_fee?.toLocaleString('en-IN')}</td>
+                                                    <td className="px-4 py-3 text-right">₹{(s.gross_fee ?? s.total_fee)?.toLocaleString('en-IN')}</td>
                                                     <td className="px-4 py-3 text-right text-green-600">
                                                         ₹{(s.paid_amount)?.toLocaleString('en-IN')}
                                                     </td>
                                                     <td className="px-4 py-3 text-right font-bold text-red-600">
-                                                        ₹{s.due_amount?.toLocaleString('en-IN')}
+                                                        ₹{(s.calculated_due_amount ?? s.due_amount)?.toLocaleString('en-IN')}
                                                     </td>
                                                 </tr>
                                             );

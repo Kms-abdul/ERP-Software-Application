@@ -327,7 +327,7 @@ const DotsDecor = () => (
 
 /* ── Curved Divider on left edge of white background ────────────────── */
 const CurvedDivider = () => (
-  <div style={styles.curvedBgContainer}>
+  <div className="login-curve" style={styles.curvedBgContainer}>
     {/* Gradient border curve behind */}
     <svg style={styles.gradientCurve} viewBox="0 0 120 1000" preserveAspectRatio="none">
       <path
@@ -362,7 +362,7 @@ const CurvedDivider = () => (
 
 /* ── Wave SVG at bottom right ──────────────────────────────────────── */
 const WaveDecor = () => (
-  <svg style={styles.waveDecor} viewBox="0 0 300 160" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <svg className="login-wave" style={styles.waveDecor} viewBox="0 0 300 160" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
       d="M 0 160 Q 120 50 300 90 L 300 160 Z"
       fill="url(#wg2)"
@@ -551,24 +551,24 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
      RENDER
      ══════════════════════════════════════════════════════════════════ */
   return (
-    <div style={styles.root}>
+    <div className="login-root" style={styles.root}>
       {/* ── LEFT PANEL ── */}
-      <div style={styles.leftPanel} aria-hidden="true" />
+      <div className="login-left" style={styles.leftPanel} aria-hidden="true" />
 
       {/* ── RIGHT PANEL ── */}
-      <div style={styles.rightPanel}>
+      <div className="login-right" style={styles.rightPanel}>
         <CurvedDivider />
         <WaveDecor />
         {/*Branch}
         {/* ── Logo ── */}
         <div style={{ ...styles.formWrapper, marginBottom: 5 }}>
           <div style={styles.logoBlock}>
-            <img src={HifzAcademyLogo} alt="Hifz Academy" style={styles.logoImg} />
+            <img className="login-logo login-logo-top" src={HifzAcademyLogo} alt="Hifz Academy" style={styles.logoImg} />
           </div>
         </div>
         <div style={{ ...styles.formWrapper, marginBottom: 10 }}>
           <div style={styles.logoBlock}>
-            <img src={Learnspacelogo} alt="MS LearnSpace" style={styles.logoImg} />
+            <img className="login-logo login-logo-main" src={Learnspacelogo} alt="MS LearnSpace" style={styles.logoImg} />
           </div>
 
           {/* ════ LOGIN VIEW ════ */}
@@ -576,7 +576,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
             <form onSubmit={handleLogin} noValidate>
               {/* Username */}
               <div
-                style={styles.inputRow}
+                className="login-input-row" style={styles.inputRow}
                 onFocus={handleFocus}
                 onBlur={handleBlur}
               >
@@ -595,7 +595,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
 
               {/* Password */}
               <div
-                style={styles.inputRow}
+                className="login-input-row" style={styles.inputRow}
                 onFocus={handleFocus}
                 onBlur={handleBlur}
               >
@@ -658,7 +658,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
               </p>
 
               <div
-                style={styles.inputRow}
+                className="login-input-row" style={styles.inputRow}
                 onFocus={handleFocus}
                 onBlur={handleBlur}
               >
@@ -702,7 +702,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
               </p>
 
               <div
-                style={styles.inputRow}
+                className="login-input-row" style={styles.inputRow}
                 onFocus={handleFocus}
                 onBlur={handleBlur}
               >
@@ -750,7 +750,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
               </p>
 
               <div
-                style={styles.inputRow}
+                className="login-input-row" style={styles.inputRow}
                 onFocus={handleFocus}
                 onBlur={handleBlur}
               >
@@ -797,7 +797,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
         </div>
 
         {/* ── DE Logo watermark (bottom right) ── */}
-        <div style={styles.deLogoWrapper}>
+        <div className="login-de" style={styles.deLogoWrapper}>
           <img src={DeLogo} alt="DE" style={styles.deLogoImg} />
         </div>
       </div>

@@ -5,11 +5,12 @@ from datetime import datetime, date
 from decimal import Decimal, InvalidOperation
 from flask import Blueprint, request, jsonify, current_app, send_file
 from werkzeug.utils import secure_filename
-from extensions import db, get_now, get_today
-from sqlalchemy import inspect, text
+from extensions import db, get_now, get_today, to_local_time
+from sqlalchemy import inspect, text, or_
+from sqlalchemy.orm import selectinload
 from models import (
     RemittanceMaster, RemittanceDenomination, RemittanceReceipt,
-    FeePayment, Branch, User, Student
+    FeePayment, FeePaymentReversal, Branch, User, Student
 )
 from helpers import token_required, require_academic_year, has_global_branch_access
 from services.sequence_service import SequenceService
@@ -92,6 +93,36 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
     today_date = get_today()
     today_str = today_date.strftime('%Y-%m-%d')
 
+    has_reversals = inspect(db.engine).has_table("fee_payment_reversals")
+
+    reversal_exists = (
+        db.session.query(FeePaymentReversal.id)
+        .filter(FeePaymentReversal.original_payment_id == FeePayment.id)
+        .exists()
+        if has_reversals
+        else None
+    )
+    active_or_reversed_status = (
+        or_(FeePayment.status == 'A', reversal_exists)
+        if reversal_exists is not None
+        else (FeePayment.status == 'A')
+    )
+
+    all_cash_reversals = []
+    if has_reversals:
+        rev_q = (
+            FeePaymentReversal.query
+            .join(FeePayment, FeePaymentReversal.original_payment_id == FeePayment.id)
+            .filter(FeePayment.payment_mode.in_(['Cash', 'CASH', 'cash']))
+        )
+        if branch_name:
+            rev_q = rev_q.filter(FeePayment.branch == branch_name)
+        all_cash_reversals = rev_q.all()
+
+    fy_opening_balance = Decimal(0)
+    today_cancelled = Decimal(0)
+    total_cash_cancelled = Decimal(0)
+
     if fy_start_year:
         start_date = date(fy_start_year, 4, 1)
         end_date = date(fy_start_year + 1, 3, 31)
@@ -99,7 +130,7 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
         # 1. Opening Balance Brought Forward From Prior Financial Years (< start_date)
         # Matches Reconciliation Dashboard Opening Balance (Opening Debit - Opening Credit)
         prev_fee_q = FeePayment.query.filter(
-            FeePayment.status == 'A',
+            active_or_reversed_status,
             FeePayment.payment_mode.in_(['Cash', 'CASH', 'cash'])
         )
         if branch_name:
@@ -122,14 +153,17 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
             prev_rem_q = prev_rem_q.filter(RemittanceMaster.branch_id == branch_id)
         prior_remittances = prev_rem_q.all()
         opening_credit = sum(Decimal(str(r.deposit_amount or 0)) for r in prior_remittances)
+        prior_cancelled = sum(
+            Decimal(str(rv.reversed_amount_paid or 0))
+            for rv in all_cash_reversals
+            if rv.reversed_at and to_local_time(rv.reversed_at).date() < start_date
+        )
 
-        fy_opening_balance = opening_debit - opening_credit
-        if fy_opening_balance < Decimal(0):
-            fy_opening_balance = Decimal(0)
+        fy_opening_balance = (opening_debit - prior_cancelled) - opening_credit
 
         # 2. Current Academic Year Collections (start_date <= payment_date <= end_date)
         curr_fee_q = FeePayment.query.filter(
-            FeePayment.status == 'A',
+            active_or_reversed_status,
             FeePayment.payment_mode.in_(['Cash', 'CASH', 'cash'])
         )
         if branch_name:
@@ -142,6 +176,12 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
         )
         curr_fee_payments = curr_fee_q.all()
         ay_cash_collected = sum(Decimal(str(p.amount_paid or 0)) for p in curr_fee_payments)
+        ay_cash_cancelled = sum(
+            Decimal(str(rv.reversed_amount_paid or 0))
+            for rv in all_cash_reversals
+            if rv.reversed_at and start_date <= to_local_time(rv.reversed_at).date() <= end_date
+        )
+        total_cash_cancelled = ay_cash_cancelled
 
         # 3. Current Academic Year Remittances (start_date <= business_date <= end_date)
         curr_rem_q = RemittanceMaster.query.filter(
@@ -156,13 +196,11 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
         ay_remitted = sum(Decimal(str(r.deposit_amount or 0)) for r in curr_remittances)
 
         # Total cumulative figures for this branch / AY
-        total_cash_collected = fy_opening_balance + ay_cash_collected
+        total_cash_collected = fy_opening_balance + ay_cash_collected - ay_cash_cancelled
         total_remitted = ay_remitted
         cash_in_hand = total_cash_collected - total_remitted
-        if cash_in_hand < Decimal(0):
-            cash_in_hand = Decimal(0)
 
-        # Daily closing calculations (Today Collections vs Yesterday's Closing)
+        # Daily closing calculations (Today Collections vs Yesterday's Closing, accounting for today's cancellations)
         today_collection = Decimal(0)
         for p in curr_fee_payments:
             p_date = getattr(p, 'payment_date', None)
@@ -170,6 +208,16 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
                 p_str = p_date.strftime('%Y-%m-%d') if hasattr(p_date, 'strftime') else str(p_date)
                 if p_str == today_str:
                     today_collection += Decimal(str(p.amount_paid or 0))
+
+        today_cancelled = (
+            sum(
+                Decimal(str(rv.reversed_amount_paid or 0))
+                for rv in all_cash_reversals
+                if rv.reversed_at and to_local_time(rv.reversed_at).date() == today_date
+            )
+            if start_date <= today_date <= end_date
+            else Decimal(0)
+        )
 
         today_remitted = Decimal(0)
         for r in curr_remittances:
@@ -179,22 +227,21 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
                 if r_str == today_str:
                     today_remitted += Decimal(str(r.deposit_amount or 0))
 
-        opening_balance = cash_in_hand - today_collection + today_remitted
-        if opening_balance < Decimal(0):
-            opening_balance = Decimal(0)
+        opening_balance = cash_in_hand - today_collection + today_cancelled + today_remitted
 
         all_active_payments = prior_fee_payments + curr_fee_payments
 
     else:
         # Fallback / Global mode without academic year filter
         fee_query = FeePayment.query.filter(
-            FeePayment.status == 'A',
+            active_or_reversed_status,
             FeePayment.payment_mode.in_(['Cash', 'CASH', 'cash'])
         )
         if branch_name:
             fee_query = fee_query.filter(FeePayment.branch == branch_name)
         all_active_payments = fee_query.all()
-        total_cash_collected = sum(Decimal(str(p.amount_paid or 0)) for p in all_active_payments)
+        total_cash_cancelled = sum(Decimal(str(rv.reversed_amount_paid or 0)) for rv in all_cash_reversals)
+        total_cash_collected = sum(Decimal(str(p.amount_paid or 0)) for p in all_active_payments) - total_cash_cancelled
 
         rem_query = RemittanceMaster.query.filter(
             RemittanceMaster.is_active == True,
@@ -206,36 +253,36 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
         total_remitted = sum(Decimal(str(r.deposit_amount or 0)) for r in all_remittances)
 
         cash_in_hand = total_cash_collected - total_remitted
-        if cash_in_hand < Decimal(0):
-            cash_in_hand = Decimal(0)
 
         today_collection = Decimal(0)
-        historical_collection = Decimal(0)
         for p in all_active_payments:
             amt = Decimal(str(p.amount_paid or 0))
             p_date = getattr(p, 'payment_date', '') or ''
             p_date_str = p_date.strftime('%Y-%m-%d') if hasattr(p_date, 'strftime') else str(p_date)
-            if p_date_str < today_str and p_date_str != '':
-                historical_collection += amt
-            else:
+            if p_date_str == today_str or p_date_str == '':
                 today_collection += amt
 
+        today_cancelled = (
+            sum(
+                Decimal(str(rv.reversed_amount_paid or 0))
+                for rv in all_cash_reversals
+                if rv.reversed_at and to_local_time(rv.reversed_at).date() == today_date
+            )
+            if start_date <= today_date <= end_date
+            else Decimal(0)
+        )
+
         today_remitted = Decimal(0)
-        historical_remitted = Decimal(0)
         for r in all_remittances:
             r_amt = Decimal(str(r.deposit_amount or 0))
             r_date = getattr(r, 'business_date', '') or ''
             r_date_str = r_date.strftime('%Y-%m-%d') if hasattr(r_date, 'strftime') else str(r_date)
-            if r_date_str < today_str and r_date_str != '':
-                historical_remitted += r_amt
-            else:
+            if r_date_str == today_str or r_date_str == '':
                 today_remitted += r_amt
 
-        opening_balance = historical_collection - historical_remitted
-        if opening_balance < Decimal(0):
-            opening_balance = Decimal(0)
+        opening_balance = cash_in_hand - today_collection + today_cancelled + today_remitted
 
-    # 3. Find unremitted cash receipts (supporting partial remittances)
+    # 3. Find unremitted active cash receipts (supporting partial remittances; cancelled receipts stay excluded)
     remitted_rows = db.session.query(RemittanceReceipt.fee_receipt_id, RemittanceReceipt.receipt_amount).join(
         RemittanceMaster, RemittanceReceipt.remittance_id == RemittanceMaster.id
     ).filter(
@@ -249,7 +296,8 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
 
     receipts_data = []
     # Sort chronologically by payment date and id for FIFO allocation
-    sorted_payments = sorted(all_active_payments, key=lambda x: (str(getattr(x, 'payment_date', '') or ''), x.id))
+    active_only_payments = [p for p in all_active_payments if getattr(p, "status", "A") == "A"]
+    sorted_payments = sorted(active_only_payments, key=lambda x: (str(getattr(x, 'payment_date', '') or ''), x.id))
     for p in sorted_payments:
         orig_amount = Decimal(str(p.amount_paid or 0))
         remitted_amt = remitted_totals.get(p.id, Decimal(0))
@@ -273,8 +321,10 @@ def calculate_branch_cash_position(branch_id, branch_name, academic_year=None):
         "opening_balance": float(opening_balance),
         "fy_opening_balance": float(fy_opening_balance) if fy_start_year else 0.0,
         "today_collection": float(today_collection),
+        "today_cancelled": float(today_cancelled),
         "today_remitted": float(today_remitted),
         "total_cash_collected": float(total_cash_collected),
+        "total_cash_cancelled": float(total_cash_cancelled),
         "total_remitted": float(total_remitted),
         "unremitted_receipts": receipts_data
     }
@@ -577,6 +627,20 @@ def list_remittances(current_user):
                 pass
                 
         remittances = query.order_by(RemittanceMaster.business_date.desc(), RemittanceMaster.id.desc()).all()
+
+        reversals_by_pid = {}
+        if inspect(db.engine).has_table("fee_payment_reversals"):
+            linked_pids = [
+                rc.fee_receipt_id
+                for r in remittances
+                for rc in r.receipts
+                if rc.fee_receipt_id
+            ]
+            if linked_pids:
+                for rv in FeePaymentReversal.query.filter(
+                    FeePaymentReversal.original_payment_id.in_(linked_pids)
+                ).all():
+                    reversals_by_pid[rv.original_payment_id] = rv
         
         result = []
         for r in remittances:
@@ -586,11 +650,27 @@ def list_remittances(current_user):
                 "amount": float(d.amount)
             } for d in r.denominations]
             
-            receipts = [{
-                "fee_receipt_id": rc.fee_receipt_id,
-                "receipt_no": rc.fee_payment.receipt_no if rc.fee_payment else str(rc.fee_receipt_id),
-                "amount": float(rc.receipt_amount)
-            } for rc in r.receipts]
+            receipts = []
+            cancelled_linked_amount = 0.0
+            for rc in r.receipts:
+                fp = rc.fee_payment
+                st = fp.status if fp else "A"
+                rv = reversals_by_pid.get(rc.fee_receipt_id)
+                amt_f = float(rc.receipt_amount)
+                if st == "I":
+                    cancelled_linked_amount += amt_f
+                receipts.append({
+                    "fee_receipt_id": rc.fee_receipt_id,
+                    "receipt_no": fp.receipt_no if fp else str(rc.fee_receipt_id),
+                    "amount": amt_f,
+                    "status": st,
+                    "cancel_reason": (rv.reason if rv else (fp.cancel_reason if fp else None)),
+                    "cancelled_at": (
+                        to_local_time(rv.reversed_at).strftime('%Y-%m-%d %H:%M')
+                        if rv and rv.reversed_at
+                        else None
+                    ),
+                })
             
             result.append({
                 "id": r.id,
@@ -613,7 +693,9 @@ def list_remittances(current_user):
                 "approved_by": get_username_safe(r.approved_by),
                 "approved_at": r.approved_at.strftime('%Y-%m-%d %H:%M:%S') if r.approved_at else "",
                 "denominations": denoms,
-                "receipts": receipts
+                "receipts": receipts,
+                "cancelled_linked_amount": round(cancelled_linked_amount, 2),
+                "has_cancelled_receipts": cancelled_linked_amount > 0,
             })
             
         return jsonify(result), 200
@@ -626,33 +708,70 @@ def list_remittances(current_user):
 def update_remittance_status(current_user, remittance_id):
     """
     Head Office admin review: Approve or Reject a remittance deposit.
+    Acquires locks strictly in global Rank 1 (Branch) -> Rank 2 (RemittanceMaster) order.
     """
     try:
+        from services.fee_transaction_service import FeeTransactionError, run_in_locked_transaction
+
+        if getattr(current_user, "role", None) not in ("Admin", "Director"):
+            return jsonify({"error": "Unauthorized: only Admin or Director can approve or reject remittances."}), 403
+
         data = request.json or {}
         new_status = data.get('status')
         if new_status not in ('Approved', 'Rejected'):
             return jsonify({"error": "Status must be Approved or Rejected"}), 400
-            
-        remittance = RemittanceMaster.query.get(remittance_id)
-        if not remittance or not remittance.is_active:
-            return jsonify({"error": "Remittance record not found"}), 404
-            
-        if remittance.status != 'Pending' and new_status == remittance.status:
-            return jsonify({"message": f"Remittance is already {remittance.status}"}), 200
-            
-        remittance.status = new_status
-        if 'remarks' in data and data['remarks']:
-            remittance.remarks = data['remarks']
-        remittance.approved_by = current_user.user_id
-        remittance.approved_at = get_now()
-        remittance.updated_by = current_user.user_id
-        
-        db.session.commit()
-        return jsonify({
-            "message": f"Remittance {remittance.remittance_no} marked as {new_status} successfully.",
-            "id": remittance.id,
-            "status": remittance.status
-        }), 200
+
+        actor_id = getattr(current_user, "user_id", None)
+
+        def _tx():
+            remit_peek = db.session.get(RemittanceMaster, remittance_id)
+            if not remit_peek or not remit_peek.is_active:
+                raise FeeTransactionError("Remittance record not found", 404, "REMITTANCE_NOT_FOUND")
+
+            # Rank 1: Branch FOR UPDATE
+            db.session.query(Branch).with_for_update().filter_by(id=remit_peek.branch_id).first()
+
+            # Rank 2: RemittanceMaster FOR UPDATE (populate_existing refreshes status from DB)
+            remittance = (
+                db.session.query(RemittanceMaster)
+                .populate_existing()
+                .with_for_update()
+                .filter_by(id=remittance_id)
+                .first()
+            )
+            if not remittance or not remittance.is_active:
+                raise FeeTransactionError("Remittance record not found", 404, "REMITTANCE_NOT_FOUND")
+
+            if remittance.status != 'Pending':
+                if new_status == remittance.status:
+                    return {
+                        "message": f"Remittance is already {remittance.status}",
+                        "id": remittance.id,
+                        "status": remittance.status,
+                    }
+                raise FeeTransactionError(
+                    f"Remittance is already {remittance.status} and cannot be changed to {new_status}.",
+                    status_code=409,
+                    error_code="REMITTANCE_ALREADY_FINALIZED",
+                )
+
+            remittance.status = new_status
+            if 'remarks' in data and data['remarks']:
+                remittance.remarks = data['remarks']
+            remittance.approved_by = actor_id
+            remittance.approved_at = get_now()
+            remittance.updated_by = actor_id
+
+            return {
+                "message": f"Remittance {remittance.remittance_no} marked as {new_status} successfully.",
+                "id": remittance.id,
+                "status": remittance.status,
+            }
+
+        payload = run_in_locked_transaction(_tx)
+        return jsonify(payload), 200
+    except FeeTransactionError as exc:
+        return jsonify(exc.to_dict()), exc.status_code
     except Exception:
         db.session.rollback()
         current_app.logger.exception("Error updating remittance status")

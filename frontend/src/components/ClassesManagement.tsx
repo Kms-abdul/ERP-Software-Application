@@ -324,19 +324,19 @@ const ClassesManagement: React.FC<ClassesManagementProps> = ({ navigateTo }) => 
             <div className="min-h-screen bg-gray-50 p-6">
                 <div className="w-full">
                     {/* Header Section */}
-                    <div className="flex items-center justify-between mb-6">
+                    <div className="flex items-center justify-between mb-6 max-md:flex-col max-md:items-start max-md:gap-3">
                         <div className="flex items-center gap-3">
                             <div className="bg-purple-600 text-white p-2 rounded-lg">
                                 <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" />
                                 </svg>
                             </div>
-                            <h1 className="text-3xl font-bold text-gray-800">Classes</h1>
+                            <h1 className="text-3xl max-md:text-2xl font-bold text-gray-800">Classes</h1>
                             <button className="text-sm text-blue-600 hover:text-blue-700 font-medium">
                                 Get Help
                             </button>
                         </div>
-                        <div className="flex gap-3">
+                        <div className="flex gap-3 max-md:flex-wrap max-md:gap-2">
                             <button className="px-4 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition-colors font-medium shadow-md">
                                 Assign Class Teachers
                             </button>

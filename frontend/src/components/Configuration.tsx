@@ -791,7 +791,7 @@ const Configuration: React.FC<ConfigurationProps> = ({ navigateTo }) => {
             {/* Header */}
             <div className="bg-white border-b sticky top-0 z-10">
                 <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-                    <div className="flex justify-between items-center h-16">
+                    <div className="flex justify-between items-center h-16 max-md:h-auto max-md:py-3 max-md:flex-wrap max-md:gap-2">
                         <div className="flex items-center gap-4">
                             <h1 className="text-xl font-bold text-gray-900 flex items-center gap-2">
                                 <span className="p-1 bg-violet-100 rounded text-violet-600">
@@ -804,7 +804,7 @@ const Configuration: React.FC<ConfigurationProps> = ({ navigateTo }) => {
                                 <span className="text-sm font-normal text-violet-600 ml-2 cursor-pointer hover:underline">Get Help</span>
                             </h1>
                         </div>
-                        <div className="flex items-center space-x-2">
+                        <div className="flex items-center space-x-2 max-md:flex-wrap max-md:space-x-0 max-md:gap-1">
                             <NavDropdown
                                 title="Masters"
                                 isActive={activeTab === 'masters'}

@@ -294,18 +294,26 @@ def normalize_fee_title(title):
 class StudentRecordLockedError(Exception):
     pass
 
-def ensure_student_editable(student_id, academic_year):
+def ensure_student_editable(student_id, academic_year, lock_for_update=False):
     from models import StudentAcademicRecord
-    record = StudentAcademicRecord.query.filter_by(
+    query = StudentAcademicRecord.query.filter_by(
         student_id=student_id,
         academic_year=academic_year
-    ).first()
+    )
+    if lock_for_update:
+        query = query.populate_existing().with_for_update()
+    record = query.first()
 
     if not record:
         raise ValueError("Student academic record not found")
 
     if record.is_locked:
         raise StudentRecordLockedError("Student record is locked")
+    return record
+
+
+def ensure_student_editable_locked(student_id, academic_year):
+    return ensure_student_editable(student_id, academic_year, lock_for_update=True)
 
 def require_editable_student(func):
     @wraps(func)
@@ -623,9 +631,9 @@ def assign_fee_to_student(student_id, fee_structure, is_student_new=False):
             ))
             
         db.session.flush()
-    except Exception as e:
+    except Exception:
         logger.exception("Fee assignment error")
-        traceback.print_exc()
+        raise
 
 def auto_enroll_student_fee(student_id, class_name, year=None, is_student_new=True):
     student = Student.query.get(student_id)

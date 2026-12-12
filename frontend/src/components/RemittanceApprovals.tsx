@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { remittanceApi } from '../api';
 import { API_URL } from '../config';
 
@@ -75,6 +75,19 @@ const RemittanceApprovals: React.FC = () => {
 
   const handleStatusChange = async (id: number, status: 'Approved' | 'Rejected', remarks?: string) => {
     try {
+      const latestRes = await remittanceApi.listRemittances({ status: 'Pending' });
+      const latestList = Array.isArray(latestRes.data) ? latestRes.data : [];
+      const latestItem = latestList.find((r: any) => r.id === id);
+      if (latestItem && latestItem.has_cancelled_receipts && !selectedItem?.has_cancelled_receipts) {
+        setSelectedItem(latestItem);
+        setShowRejectModal(false);
+        setMessage({
+          text: 'A linked receipt in this remittance was cancelled after you opened it. Please review the updated details before confirming.',
+          type: 'error',
+        });
+        return;
+      }
+
       await remittanceApi.updateStatus(id, status, remarks);
       setMessage({
         text: `Remittance successfully marked as ${status}.`,
@@ -112,17 +125,33 @@ const RemittanceApprovals: React.FC = () => {
     }
   };
 
+  // UI guard against double taps / double clicks on Approve / Reject.
+  // The approval logic itself is unchanged (handleStatusChange).
+  const statusSubmitRef = useRef(false);
+  const [isSubmittingStatus, setIsSubmittingStatus] = useState(false);
+  const submitStatusChange = async (id: number, status: 'Approved' | 'Rejected', remarks?: string) => {
+    if (statusSubmitRef.current) return;
+    statusSubmitRef.current = true;
+    setIsSubmittingStatus(true);
+    try {
+      await handleStatusChange(id, status, remarks);
+    } finally {
+      statusSubmitRef.current = false;
+      setIsSubmittingStatus(false);
+    }
+  };
+
   const pendingCount = remittances.filter(r => r.status === 'Pending').length;
   const pendingAmount = remittances.filter(r => r.status === 'Pending').reduce((sum, r) => sum + r.deposit_amount, 0);
   const approvedAmount = remittances.filter(r => r.status === 'Approved').reduce((sum, r) => sum + r.deposit_amount, 0);
 
   return (
-    <div className="max-w-7xl mx-auto p-4 space-y-6">
+    <div className="max-w-7xl mx-auto p-4 space-y-6 max-md:p-0 max-md:space-y-4">
       {/* Header Banner */}
-      <div className="bg-gradient-to-r from-white-900 via-indigo-800 to-slate-900 text-black rounded-xl p-6 shadow-xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+      <div className="bg-gradient-to-r from-white-900 via-indigo-800 to-slate-900 text-black rounded-xl p-6 max-md:p-4 shadow-xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
         <div>
           <div className="flex items-center space-x-2.5">
-            <h1 className="text-2xl font-black tracking-tight">Head Office Remittance Approvals</h1>
+            <h1 className="text-2xl max-md:text-xl font-black tracking-tight">Head Office Remittance Approvals</h1>
           </div>
           <p className="text-slate-900 text-sm mt-1">
             Audit Review &amp; Authorization of Branch Daily Cash Deposits &amp; Bank Slips
@@ -183,7 +212,7 @@ const RemittanceApprovals: React.FC = () => {
 
       {/* Filter Toolbar */}
       <div className="bg-white rounded-xl p-4 shadow-sm border border-slate-200 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center space-x-2">
+        <div className="flex items-center space-x-2 max-md:flex-wrap max-md:space-x-0 max-md:gap-2">
           <span className="text-xs font-black text-slate-600 uppercase mr-1">Status:</span>
           {['Pending', 'Approved', 'Rejected', 'All'].map((s) => (
             <button
@@ -199,20 +228,20 @@ const RemittanceApprovals: React.FC = () => {
           ))}
         </div>
 
-        <div className="flex items-center gap-2 text-xs font-bold text-slate-600">
-          <span>Date Range:</span>
+        <div className="flex items-center gap-2 text-xs font-bold text-slate-600 max-md:flex-wrap max-md:w-full">
+          <span className="max-md:w-full">Date Range:</span>
           <input
             type="date"
             value={startDate}
             onChange={(e) => setStartDate(e.target.value)}
-            className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-800 font-semibold outline-none focus:ring-1 focus:ring-blue-500"
+            className="max-md:flex-1 max-md:min-w-0 max-md:py-2 px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-800 font-semibold outline-none focus:ring-1 focus:ring-blue-500"
           />
           <span>to</span>
           <input
             type="date"
             value={endDate}
             onChange={(e) => setEndDate(e.target.value)}
-            className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-800 font-semibold outline-none focus:ring-1 focus:ring-blue-500"
+            className="max-md:flex-1 max-md:min-w-0 max-md:py-2 px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-800 font-semibold outline-none focus:ring-1 focus:ring-blue-500"
           />
           {(startDate || endDate) && (
             <button
@@ -236,7 +265,61 @@ const RemittanceApprovals: React.FC = () => {
             No remittances found matching your filters.
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <>
+          {/* Mobile (< md): one card per remittance - same data and actions as the table */}
+          <ul className="md:hidden divide-y divide-slate-100">
+            {remittances.map((rem) => (
+              <li key={rem.id} className="p-3 space-y-2 text-sm">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-black text-blue-700 break-all">{rem.remittance_no}</div>
+                    <div className="text-xs text-slate-600"><span className="font-bold text-slate-800">{rem.branch_name}</span> &bull; {rem.business_date}</div>
+                  </div>
+                  <span className={`px-2.5 py-1 rounded-full text-xs font-extrabold flex-shrink-0 ${rem.status === 'Approved'
+                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                    : rem.status === 'Rejected'
+                      ? 'bg-rose-100 text-rose-800 border border-rose-300'
+                      : 'bg-amber-100 text-amber-800 border border-amber-300'
+                    }`}>
+                    {rem.status === 'Approved' ? '✓ Approved' : rem.status === 'Rejected' ? '✕ Rejected' : '⌛ Pending'}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-600">
+                  {rem.deposit_type === 'Bank'
+                    ? <>🏦 Bank Deposit &bull; {rem.bank_name || 'N/A'} &bull; {rem.account_number || 'N/A'}{rem.reference_no ? <> &bull; Ref: {rem.reference_no}</> : null}</>
+                    : <>🏢 Corporate Office{rem.reference_no ? <> &bull; Slip: {rem.reference_no}</> : null}</>}
+                </div>
+                <div className="grid grid-cols-2 gap-2 bg-slate-50 rounded-lg p-2">
+                  <div className="text-[11px] uppercase font-bold text-slate-500">System Hand Cash<div className="text-sm normal-case text-slate-700">₹{rem.cash_in_hand.toLocaleString()}</div></div>
+                  <div className="text-[11px] uppercase font-bold text-emerald-700 text-right">Deposit Amount<div className="text-base normal-case font-black">₹{rem.deposit_amount.toLocaleString()}</div></div>
+                </div>
+                {rem.has_cancelled_receipts && (
+                  <div className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-300 rounded px-2 py-1">
+                    ⚠ ₹{Number(rem.cancelled_linked_amount || 0).toLocaleString()} Receipt Cancelled
+                  </div>
+                )}
+                <div className="flex gap-2">
+                  {rem.attachment_path ? (
+                    <button
+                      onClick={() => handleDownloadAttachment(rem.id, rem.remittance_no)}
+                      className="flex-1 min-h-[40px] text-xs font-extrabold bg-blue-50 text-blue-700 px-3 rounded-lg border border-blue-200"
+                    >
+                      📎 View Slip
+                    </button>
+                  ) : (
+                    <span className="flex-1 min-h-[40px] flex items-center justify-center text-xs text-slate-400 italic">No Attachment</span>
+                  )}
+                  <button
+                    onClick={() => setSelectedItem(rem)}
+                    className="flex-1 min-h-[40px] text-xs font-black bg-slate-900 text-white px-3 rounded-lg shadow"
+                  >
+                    🔍 Inspect &amp; Review
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+          <div className="overflow-x-auto max-md:hidden">
             <table className="w-full text-left border-collapse text-sm">
               <thead>
                 <tr className="bg-slate-100 text-slate-700 font-black text-xs uppercase border-b">
@@ -282,6 +365,11 @@ const RemittanceApprovals: React.FC = () => {
                         }`}>
                         {rem.status === 'Approved' ? '✓ Approved' : rem.status === 'Rejected' ? '✕ Rejected' : '⌛ Pending'}
                       </span>
+                      {rem.has_cancelled_receipts && (
+                        <div className="mt-1 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-300 rounded px-2 py-0.5 inline-block">
+                          ⚠ ₹{Number(rem.cancelled_linked_amount || 0).toLocaleString()} Receipt Cancelled
+                        </div>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-center">
                       {rem.attachment_path ? (
@@ -308,18 +396,19 @@ const RemittanceApprovals: React.FC = () => {
               </tbody>
             </table>
           </div>
+          </>
         )}
       </div>
 
       {/* Detailed Review & Denomination Modal */}
       {selectedItem && (
-        <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-fadeIn">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-3xl w-full max-h-[90vh] overflow-y-auto border border-slate-200">
+        <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center z-50 p-4 max-sm:p-0 max-sm:items-end animate-fadeIn">
+          <div className="bg-white rounded-2xl max-sm:rounded-b-none shadow-2xl max-w-3xl w-full max-h-[90vh] max-sm:max-h-[92dvh] overflow-y-auto border border-slate-200">
             {/* Modal Header */}
-            <div className="p-6 bg-slate-900 text-white flex items-center justify-between rounded-t-2xl">
+            <div className="p-6 max-sm:p-4 bg-slate-900 text-white flex items-center justify-between rounded-t-2xl">
               <div>
                 <span className="text-xs uppercase text-amber-400 font-extrabold">Remittance Audit Voucher</span>
-                <h2 className="text-2xl font-black mt-0.5">{selectedItem.remittance_no} &bull; {selectedItem.branch_name}</h2>
+                <h2 className="text-2xl max-sm:text-lg font-black mt-0.5 break-all">{selectedItem.remittance_no} &bull; {selectedItem.branch_name}</h2>
               </div>
               <button
                 onClick={() => { setSelectedItem(null); setShowRejectModal(false); }}
@@ -330,16 +419,16 @@ const RemittanceApprovals: React.FC = () => {
             </div>
 
             {/* Modal Body */}
-            <div className="p-6 space-y-6">
+            <div className="p-6 space-y-6 max-sm:p-3 max-sm:space-y-4">
               {/* Top Financial Breakdown */}
-              <div className="grid grid-cols-3 gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
+              <div className="grid grid-cols-3 gap-4 max-sm:gap-2 max-sm:p-3 bg-slate-50 p-4 rounded-xl border border-slate-200">
                 <div>
                   <span className="text-[11px] uppercase text-slate-500 font-extrabold block">System Hand Cash</span>
                   <span className="text-lg font-black text-slate-700">₹{selectedItem.cash_in_hand.toLocaleString()}</span>
                 </div>
                 <div>
                   <span className="text-[11px] uppercase text-emerald-700 font-extrabold block">Deposit Amount</span>
-                  <span className="text-2xl font-black text-emerald-700">₹{selectedItem.deposit_amount.toLocaleString()}</span>
+                  <span className="text-2xl max-sm:text-lg font-black text-emerald-700 break-words">₹{selectedItem.deposit_amount.toLocaleString()}</span>
                 </div>
                 <div>
                   <span className="text-[11px] uppercase text-slate-500 font-extrabold block">Remaining Balance</span>
@@ -433,6 +522,23 @@ const RemittanceApprovals: React.FC = () => {
                       </div>
                     )}
                   </div>
+
+                  {selectedItem.receipts && selectedItem.receipts.some((rc: any) => rc.status === 'I') && (
+                    <div className="p-3 bg-amber-50 border border-amber-300 rounded-lg text-xs space-y-1">
+                      <div className="font-extrabold text-amber-900">
+                        ⚠ Post-Remittance Cancelled Receipt(s) (Adjusted in Cash Ledger &amp; Hand Cash):
+                      </div>
+                      {selectedItem.receipts
+                        .filter((rc: any) => rc.status === 'I')
+                        .map((rc: any, i: number) => (
+                          <div key={i} className="text-amber-800 font-medium">
+                            • Receipt <strong>{rc.receipt_no}</strong> (₹{Number(rc.amount || 0).toLocaleString()})
+                            {rc.cancelled_at ? ` cancelled on ${rc.cancelled_at}` : ' cancelled'}
+                            {rc.cancel_reason ? ` — ${rc.cancel_reason}` : ''}
+                          </div>
+                        ))}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -456,24 +562,26 @@ const RemittanceApprovals: React.FC = () => {
                         Cancel
                       </button>
                       <button
-                        onClick={() => handleStatusChange(selectedItem.id, 'Rejected', rejectionRemarks)}
-                        className="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs rounded-lg shadow transition"
+                        onClick={() => submitStatusChange(selectedItem.id, 'Rejected', rejectionRemarks)}
+                        disabled={isSubmittingStatus}
+                        className="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs rounded-lg shadow transition disabled:opacity-60 disabled:cursor-not-allowed"
                       >
                         Confirm Rejection
                       </button>
                     </div>
                   </div>
                 ) : (
-                  <div className="pt-4 border-t flex justify-end gap-4">
+                  <div className="pt-4 border-t flex justify-end gap-4 max-sm:gap-2">
                     <button
                       onClick={() => setShowRejectModal(true)}
-                      className="px-5 py-2.5 bg-rose-100 hover:bg-rose-200 text-rose-800 font-extrabold text-sm rounded-xl border border-rose-300 transition shadow-sm"
+                      className="max-sm:flex-1 max-sm:py-3 px-5 py-2.5 bg-rose-100 hover:bg-rose-200 text-rose-800 font-extrabold text-sm rounded-xl border border-rose-300 transition shadow-sm"
                     >
                       ✕ Reject Deposit
                     </button>
                     <button
-                      onClick={() => handleStatusChange(selectedItem.id, 'Approved')}
-                      className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm rounded-xl shadow-lg transition"
+                      onClick={() => submitStatusChange(selectedItem.id, 'Approved')}
+                      disabled={isSubmittingStatus}
+                      className="max-sm:flex-1 max-sm:py-3 px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm rounded-xl shadow-lg transition disabled:opacity-60 disabled:cursor-not-allowed"
                     >
                       ✓ Authorize &amp; Approve Remittance
                     </button>

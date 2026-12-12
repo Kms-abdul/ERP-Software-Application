@@ -13,6 +13,7 @@ import {
 } from './FeeReportComponents';
 import FeeReceipt from './FeeReceipt';
 import api from '../api';
+import { buildReceiptDataFromApi, getReceiptLineOpeningAmount } from '../utils/feeCalculations';
 
 interface FeeReportsProps {
     singleDailyMode?: boolean;
@@ -70,6 +71,7 @@ const FeeReports: React.FC<FeeReportsProps> = ({ singleDailyMode }) => {
                 const match = installments.find((i: any) => i.title === p.installment || i.title === `${p.installment} Fee`);
                 return {
                     ...p,
+                    gross_amount: getReceiptLineOpeningAmount(p, res.data),
                     sr: match ? match.sr : 0
                 };
             });
@@ -77,39 +79,15 @@ const FeeReports: React.FC<FeeReportsProps> = ({ singleDailyMode }) => {
             // 4. Group Items
             const groupedItems = groupInstallments(enrichedPayments);
 
-            // 5. Calculate Totals based on the raw payments to ensure accuracy
-            const totalPaid = payments.reduce((sum: number, p: any) => sum + parseFloat(p.amount_paid), 0);
-            const totalConcession = payments.reduce((sum: number, p: any) => sum + parseFloat(p.concession_amount), 0);
-            const totalGross = payments.reduce((sum: number, p: any) => sum + parseFloat(p.gross_amount || 0), 0) || (totalPaid + totalConcession);
-
-            // For historical receipts, "due" matches the snapshot at that time usually, or 0 if paid. 
-            // The receipt displays the CURRENT due for the student usually, or the due for those specific items?
-            // In TakeFee, 'due' is the remaining balance on the receipt items? No, usually total student due.
-            // Let's stick to the Receipt Data's total due if available, or 0.
-            const totalDue = payments.reduce((sum: number, p: any) => sum + parseFloat(p.due_amount || 0), 0);
-
-            // 6. Construct Receipt Data object
-            const formattedData = {
-                studentName: res.data.studentName || payments[0]?.name, // Prefer API root property
-                fatherName: res.data.fatherName || payments[0]?.fatherName,
-                fatherPhone: res.data.fatherPhone || payments[0]?.fatherPhone,
-                admissionNo: res.data.admissionNo || payments[0]?.admNo,
-                branch: res.data.branch || payments[0]?.branch,
-                className: res.data.className || payments[0]?.class,
-                receiptNo: receiptNo,
-                paymentDate: res.data.paymentDate || payments[0]?.payment_date,
-                paymentMode: res.data.paymentMode || payments[0]?.mode,
-                paymentNote: res.data.paymentNote || "",
-                items: groupedItems.map((g, i) => ({
+            // 5. Construct Receipt Data strictly from canonical backend response
+            const formattedData = buildReceiptDataFromApi(
+                res.data,
+                groupedItems.map((g) => ({
                     title: g.title,
                     payable: g.payable
                 })),
-                amount: totalGross,
-                concession: totalConcession,
-                payable: totalGross - totalConcession,
-                paid: totalPaid,
-                due: totalDue
-            };
+                receiptNo
+            );
 
             setReceiptData(formattedData);
         } catch (err: any) {
