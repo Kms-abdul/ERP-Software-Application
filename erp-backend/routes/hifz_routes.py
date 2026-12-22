@@ -41,24 +41,26 @@ def validate_reward_rule_data(data):
     missing_fields = [
         field for field in required_fields
         if data.get(field) in (None, "")
+        or (isinstance(data.get(field), str) and not data.get(field).strip())
     ]
 
     if missing_fields:
         return None, f"Missing required fields: {', '.join(missing_fields)}"
 
+    para_number = str(data["para_number"]).strip()
+    if len(para_number) > 100:
+        return None, "Para name/number must be 100 characters or fewer."
+
     try:
         cleaned_data = {
-            "para_number": int(data["para_number"]),
+            "para_number": para_number,
             "days_limit": int(data["days_limit"]),
             "excellent_amount": Decimal(str(data["excellent_amount"])),
             "very_good_amount": Decimal(str(data["very_good_amount"])),
             "good_amount": Decimal(str(data["good_amount"])),
         }
     except (ValueError, InvalidOperation):
-        return None, "Para number, days limit, and amounts must be valid numbers."
-
-    if not 1 <= cleaned_data["para_number"] <= 30:
-        return None, "Para number must be between 1 and 30."
+        return None, "Days limit and amounts must be valid numbers."
 
     if cleaned_data["days_limit"] <= 0:
         return None, "Days limit must be greater than zero."
@@ -227,20 +229,29 @@ def _parse_and_compute_student_reward(data, require_student=True):
             "message": "Student, para, reward limit, days taken, and performance are required."
         }), 400)
 
+    para_number = str(para_number).strip()
+    if not para_number:
+        return None, (jsonify({
+            "message": "Student, para, reward limit, days taken, and performance are required."
+        }), 400)
+    if len(para_number) > 100:
+        return None, (jsonify({
+            "message": "Para name/number must be 100 characters or fewer."
+        }), 400)
+
     try:
         if require_student:
             student_id = int(student_id)
-        para_number = int(para_number)
         reward_rule_id = int(reward_rule_id)
         no_of_days = int(no_of_days)
     except (TypeError, ValueError):
         return None, (jsonify({
-            "message": "Student, para, reward limit, and days must be numbers."
+            "message": "Student, reward limit, and days must be numbers."
         }), 400)
 
-    if not 1 <= para_number <= 30 or no_of_days <= 0:
+    if no_of_days <= 0:
         return None, (jsonify({
-            "message": "Para must be between 1 and 30 and days must be greater than zero."
+            "message": "Days must be greater than zero."
         }), 400)
 
     if performance_type not in ("Excellent", "Very Good", "Good"):

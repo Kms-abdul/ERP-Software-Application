@@ -1088,7 +1088,7 @@ class HifzReward(db.Model, AuditMixin):
 
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
 
-    para_number = db.Column(db.Integer, nullable=False, index=True)
+    para_number = db.Column(db.String(100), nullable=False, index=True)
     days_limit = db.Column(db.Integer, nullable=False)
 
     excellent_amount = db.Column(db.Numeric(10, 2), nullable=False)
@@ -1121,7 +1121,7 @@ class StudentHifzReward(db.Model, AuditMixin):
         nullable=False
     )
 
-    para_number = db.Column(db.Integer, nullable=False)
+    para_number = db.Column(db.String(100), nullable=False)
     no_of_days = db.Column(db.Integer, nullable=False)
 
     performance_type = db.Column(

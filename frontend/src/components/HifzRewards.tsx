@@ -5,7 +5,7 @@ import api from "../api";
 
 interface RewardRule {
   id: number;
-  para_number: number;
+  para_number: string | number;
   days_limit: number;
   excellent_amount: number;
   very_good_amount: number;
@@ -44,7 +44,7 @@ interface StudentReward {
   branch: string;
   class_name: string;
   section: string;
-  para_number: number;
+  para_number: string | number;
   no_of_days: number;
   performance_type: string;
   days_limit: number;
@@ -65,7 +65,7 @@ interface StudentRewardSummary {
 }
 
 interface ParaLimitSummary {
-  para_number: number;
+  para_number: string | number;
   days_limit: number;
   entries: number;
   winners: number;
@@ -366,7 +366,7 @@ const HifzRewards: React.FC = () => {
     try {
       const payload = {
         student_id: Number(selectedStudentId),
-        para_number: Number(selectedPara),
+        para_number: selectedPara,
         reward_rule_id: Number(selectedRuleId),
         no_of_days: Number(daysTaken),
         performance_type: performance,
@@ -475,7 +475,9 @@ const HifzRewards: React.FC = () => {
       summary.set(key, row);
     });
     return Array.from(summary.values()).sort(
-      (a, b) => a.para_number - b.para_number || a.days_limit - b.days_limit
+      (a, b) =>
+        String(a.para_number).localeCompare(String(b.para_number), undefined, { numeric: true }) ||
+        a.days_limit - b.days_limit
     );
   }, [studentRewards]);
 
@@ -586,11 +588,10 @@ const HifzRewards: React.FC = () => {
                 setActiveTab(tab.id);
                 setSelectedStudentId("");
               }}
-              className={`border-b-2 px-4 py-3 text-sm font-medium ${
-                activeTab === tab.id
-                  ? "border-emerald-600 text-emerald-700"
-                  : "border-transparent text-slate-600 hover:text-slate-900"
-              }`}
+              className={`border-b-2 px-4 py-3 text-sm font-medium ${activeTab === tab.id
+                ? "border-emerald-600 text-emerald-700"
+                : "border-transparent text-slate-600 hover:text-slate-900"
+                }`}
               aria-current={activeTab === tab.id ? "page" : undefined}
             >
               {tab.label}
@@ -607,78 +608,77 @@ const HifzRewards: React.FC = () => {
         {activeTab === "settings" && (
           <>
             {!isTeacher && (
-            <section className="rounded-xl border border-slate-200 bg-white p-6">
-              <h2 className="mb-5 font-semibold text-slate-900">
-                {editingId ? "Edit Reward Settings" : "Add Reward Settings"}
-              </h2>
-              <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-4 md:grid-cols-5">
-                <input
-                  name="para_number"
-                  value={form.para_number}
-                  onChange={handleChange}
-                  placeholder="Para number"
-                  type="number"
-                  min="1"
-                  max="30"
-                  className="rounded-lg border px-3 py-2"
-                  required
-                />
-                <input
-                  name="days_limit"
-                  value={form.days_limit}
-                  onChange={handleChange}
-                  placeholder="Limit days"
-                  type="number"
-                  min="1"
-                  className="rounded-lg border px-3 py-2"
-                  required
-                />
-                <input
-                  name="excellent_amount"
-                  value={form.excellent_amount}
-                  onChange={handleChange}
-                  placeholder="Excellent amount"
-                  type="number"
-                  min="0"
-                  className="rounded-lg border px-3 py-2"
-                  required
-                />
-                <input
-                  name="very_good_amount"
-                  value={form.very_good_amount}
-                  onChange={handleChange}
-                  placeholder="Very Good amount"
-                  type="number"
-                  min="0"
-                  className="rounded-lg border px-3 py-2"
-                  required
-                />
-                <input
-                  name="good_amount"
-                  value={form.good_amount}
-                  onChange={handleChange}
-                  placeholder="Good amount"
-                  type="number"
-                  min="0"
-                  className="rounded-lg border px-3 py-2"
-                  required
-                />
-                <div className="flex gap-3 md:col-span-5">
-                  <button className="rounded-lg bg-emerald-600 px-5 py-2 text-white">
-                    {editingId ? "Update Settings" : "Save Settings"}
-                  </button>
-                  {editingId && (
-                    <button
-                      type="button"
-                      onClick={resetForm}
-                      className="rounded-lg border border-slate-300 px-5 py-2"
-                    >
-                      Cancel
+              <section className="rounded-xl border border-slate-200 bg-white p-6">
+                <h2 className="mb-5 font-semibold text-slate-900">
+                  {editingId ? "Edit Reward Settings" : "Add Reward Settings"}
+                </h2>
+                <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-4 md:grid-cols-5">
+                  <input
+                    name="para_number"
+                    value={form.para_number}
+                    onChange={handleChange}
+                    placeholder="Para number"
+                    type="text"
+                    maxLength={100}
+                    className="rounded-lg border px-3 py-2"
+                    required
+                  />
+                  <input
+                    name="days_limit"
+                    value={form.days_limit}
+                    onChange={handleChange}
+                    placeholder="Limit days"
+                    type="number"
+                    min="1"
+                    className="rounded-lg border px-3 py-2"
+                    required
+                  />
+                  <input
+                    name="excellent_amount"
+                    value={form.excellent_amount}
+                    onChange={handleChange}
+                    placeholder="Excellent amount"
+                    type="number"
+                    min="0"
+                    className="rounded-lg border px-3 py-2"
+                    required
+                  />
+                  <input
+                    name="very_good_amount"
+                    value={form.very_good_amount}
+                    onChange={handleChange}
+                    placeholder="Very Good amount"
+                    type="number"
+                    min="0"
+                    className="rounded-lg border px-3 py-2"
+                    required
+                  />
+                  <input
+                    name="good_amount"
+                    value={form.good_amount}
+                    onChange={handleChange}
+                    placeholder="Good amount"
+                    type="number"
+                    min="0"
+                    className="rounded-lg border px-3 py-2"
+                    required
+                  />
+                  <div className="flex gap-3 md:col-span-5">
+                    <button className="rounded-lg bg-emerald-600 px-5 py-2 text-white">
+                      {editingId ? "Update Settings" : "Save Settings"}
                     </button>
-                  )}
-                </div>
-              </form>
-            </section>
+                    {editingId && (
+                      <button
+                        type="button"
+                        onClick={resetForm}
+                        className="rounded-lg border border-slate-300 px-5 py-2"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                </form>
+              </section>
             )}
 
             <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
@@ -798,8 +798,8 @@ const HifzRewards: React.FC = () => {
                   {selectedClass && selectedSection
                     ? `${selectedClass} · Section ${selectedSection}`
                     : studentSearch.trim()
-                    ? "Search Results"
-                    : "Students"}
+                      ? "Search Results"
+                      : "Students"}
                 </h3>
                 <p className="mt-1 text-sm text-slate-500">
                   {loadingStudents
@@ -943,201 +943,201 @@ const HifzRewards: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 gap-4 rounded-2xl border border-slate-200 bg-white p-5 md:grid-cols-3">
-            <label className="text-sm font-medium text-slate-700">
-              Branch
-              <input
-                value={branchDisplayName}
-                readOnly
-                aria-readonly="true"
-                className="mt-1 block w-full cursor-not-allowed rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-600"
-              />
-            </label>
-            <label className="text-sm font-medium text-slate-700">
-              Class
-              <select
-                value={selectedClass}
-                onChange={(event) => {
-                  setSelectedClass(event.target.value);
-                  setSelectedStudentId("");
-                }}
-                className="mt-1 block w-full rounded-lg border px-3 py-2"
-                disabled={!classes.length}
-              >
-                <option value="">All Classes</option>
-                {classes.map((classOption) => (
-                  <option key={classOption.id} value={classOption.class_name}>
-                    {classOption.class_name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="text-sm font-medium text-slate-700">
-              Section
-              <select
-                value={selectedSection}
-                onChange={(event) => {
-                  setSelectedSection(event.target.value);
-                  setSelectedStudentId("");
-                }}
-                className="mt-1 block w-full rounded-lg border px-3 py-2"
-                disabled={!sections.length}
-              >
-                <option value="">All Sections</option>
-                {sections.map((section) => (
-                  <option key={section} value={section}>{section}</option>
-                ))}
-              </select>
-            </label>
+              <label className="text-sm font-medium text-slate-700">
+                Branch
+                <input
+                  value={branchDisplayName}
+                  readOnly
+                  aria-readonly="true"
+                  className="mt-1 block w-full cursor-not-allowed rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-600"
+                />
+              </label>
+              <label className="text-sm font-medium text-slate-700">
+                Class
+                <select
+                  value={selectedClass}
+                  onChange={(event) => {
+                    setSelectedClass(event.target.value);
+                    setSelectedStudentId("");
+                  }}
+                  className="mt-1 block w-full rounded-lg border px-3 py-2"
+                  disabled={!classes.length}
+                >
+                  <option value="">All Classes</option>
+                  {classes.map((classOption) => (
+                    <option key={classOption.id} value={classOption.class_name}>
+                      {classOption.class_name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-sm font-medium text-slate-700">
+                Section
+                <select
+                  value={selectedSection}
+                  onChange={(event) => {
+                    setSelectedSection(event.target.value);
+                    setSelectedStudentId("");
+                  }}
+                  className="mt-1 block w-full rounded-lg border px-3 py-2"
+                  disabled={!sections.length}
+                >
+                  <option value="">All Sections</option>
+                  {sections.map((section) => (
+                    <option key={section} value={section}>{section}</option>
+                  ))}
+                </select>
+              </label>
             </div>
 
-          {reportMessage && (
-            <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-red-700">
-              {reportMessage}
-            </div>
-          )}
+            {reportMessage && (
+              <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-red-700">
+                {reportMessage}
+              </div>
+            )}
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div className="flex items-center gap-4 rounded-2xl border border-blue-100 bg-white p-5 shadow-sm">
-              <div className="rounded-xl bg-blue-50 p-3 text-blue-700"><Users className="h-5 w-5" /></div>
-              <div>
-                <p className="text-sm text-slate-500">Reward entries</p>
-                <p className="text-2xl font-bold text-slate-900">{studentRewards.length}</p>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div className="flex items-center gap-4 rounded-2xl border border-blue-100 bg-white p-5 shadow-sm">
+                <div className="rounded-xl bg-blue-50 p-3 text-blue-700"><Users className="h-5 w-5" /></div>
+                <div>
+                  <p className="text-sm text-slate-500">Reward entries</p>
+                  <p className="text-2xl font-bold text-slate-900">{studentRewards.length}</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-4 rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm">
+                <div className="rounded-xl bg-emerald-50 p-3 text-emerald-700"><Award className="h-5 w-5" /></div>
+                <div>
+                  <p className="text-sm text-slate-500">Prizes won</p>
+                  <p className="text-2xl font-bold text-emerald-700">{totalPrizesWon}</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-4 rounded-2xl border border-amber-100 bg-white p-5 shadow-sm">
+                <div className="rounded-xl bg-amber-50 p-3 text-amber-700"><WalletCards className="h-5 w-5" /></div>
+                <div>
+                  <p className="text-sm text-slate-500">Total reward amount</p>
+                  <p className="text-2xl font-bold text-amber-700">₹{totalRewardAmount.toFixed(2)}</p>
+                </div>
               </div>
             </div>
-            <div className="flex items-center gap-4 rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm">
-              <div className="rounded-xl bg-emerald-50 p-3 text-emerald-700"><Award className="h-5 w-5" /></div>
-              <div>
-                <p className="text-sm text-slate-500">Prizes won</p>
-                <p className="text-2xl font-bold text-emerald-700">{totalPrizesWon}</p>
+
+            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+              <div className="border-b border-slate-100 px-5 py-4">
+                <h3 className="font-semibold text-slate-900">Student Prize Summary</h3>
+                <p className="mt-1 text-sm text-slate-500">Select a student to review their full reward history.</p>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+                    <tr>
+                      <th className="px-4 py-3">Branch</th>
+                      <th className="px-4 py-3">Class / Section</th>
+                      <th className="px-4 py-3">Admission No</th>
+                      <th className="px-4 py-3">Student</th>
+                      <th className="px-4 py-3">Prizes Won</th>
+                      <th className="px-4 py-3">Total Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {loadingReport ? (
+                      <tr><td colSpan={6} className="px-4 py-4">Loading report...</td></tr>
+                    ) : studentSummaries.length === 0 ? (
+                      <tr><td colSpan={6} className="px-4 py-4">No student rewards found.</td></tr>
+                    ) : studentSummaries.map((student) => (
+                      <tr key={student.student_id} className="border-t border-slate-100 hover:bg-slate-50">
+                        <td className="px-4 py-3">{student.branch}</td>
+                        <td className="px-4 py-3">{student.class_name} / {student.section}</td>
+                        <td className="px-4 py-3">{student.admission_no}</td>
+                        <td className="px-4 py-3">
+                          <button
+                            type="button"
+                            onClick={() => openStudentDetails(student.student_id)}
+                            className="font-medium text-emerald-800 hover:underline"
+                          >
+                            {student.student_name}
+                          </button>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className="rounded-full bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700">
+                            {student.prizes_won}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 font-medium">₹{student.reward_amount.toFixed(2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
-            <div className="flex items-center gap-4 rounded-2xl border border-amber-100 bg-white p-5 shadow-sm">
-              <div className="rounded-xl bg-amber-50 p-3 text-amber-700"><WalletCards className="h-5 w-5" /></div>
-              <div>
-                <p className="text-sm text-slate-500">Total reward amount</p>
-                <p className="text-2xl font-bold text-amber-700">₹{totalRewardAmount.toFixed(2)}</p>
+
+            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+              <div className="border-b border-slate-100 px-5 py-4">
+                <h3 className="font-semibold text-slate-900">Para and Day-limit Winners</h3>
+                <p className="mt-1 text-sm text-slate-500">Compare student wins for each configured Para limit.</p>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+                    <tr>
+                      <th className="px-4 py-3">Para</th>
+                      <th className="px-4 py-3">Day Limit</th>
+                      <th className="px-4 py-3">Student Entries</th>
+                      <th className="px-4 py-3">Students Won</th>
+                      <th className="px-4 py-3">Total Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {paraLimitSummaries.length === 0 ? (
+                      <tr><td colSpan={5} className="px-4 py-4">No Para results found.</td></tr>
+                    ) : paraLimitSummaries.map((summary) => (
+                      <tr key={`${summary.para_number}-${summary.days_limit}`} className="border-t border-slate-100">
+                        <td className="px-4 py-3">Para {summary.para_number}</td>
+                        <td className="px-4 py-3">{summary.days_limit} days</td>
+                        <td className="px-4 py-3">{summary.entries}</td>
+                        <td className="px-4 py-3">{summary.winners}</td>
+                        <td className="px-4 py-3">₹{summary.reward_amount.toFixed(2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
-          </div>
 
-          <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-          <div className="border-b border-slate-100 px-5 py-4">
-            <h3 className="font-semibold text-slate-900">Student Prize Summary</h3>
-            <p className="mt-1 text-sm text-slate-500">Select a student to review their full reward history.</p>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
-                <tr>
-                  <th className="px-4 py-3">Branch</th>
-                  <th className="px-4 py-3">Class / Section</th>
-                  <th className="px-4 py-3">Admission No</th>
-                  <th className="px-4 py-3">Student</th>
-                  <th className="px-4 py-3">Prizes Won</th>
-                  <th className="px-4 py-3">Total Amount</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loadingReport ? (
-                  <tr><td colSpan={6} className="px-4 py-4">Loading report...</td></tr>
-                ) : studentSummaries.length === 0 ? (
-                  <tr><td colSpan={6} className="px-4 py-4">No student rewards found.</td></tr>
-                ) : studentSummaries.map((student) => (
-                  <tr key={student.student_id} className="border-t border-slate-100 hover:bg-slate-50">
-                    <td className="px-4 py-3">{student.branch}</td>
-                    <td className="px-4 py-3">{student.class_name} / {student.section}</td>
-                    <td className="px-4 py-3">{student.admission_no}</td>
-                    <td className="px-4 py-3">
-                      <button
-                        type="button"
-                        onClick={() => openStudentDetails(student.student_id)}
-                        className="font-medium text-emerald-800 hover:underline"
-                      >
-                        {student.student_name}
-                      </button>
-                    </td>
-                    <td className="px-4 py-3">
-                      <span className="rounded-full bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700">
-                        {student.prizes_won}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 font-medium">₹{student.reward_amount.toFixed(2)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          </div>
-
-          <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-          <div className="border-b border-slate-100 px-5 py-4">
-            <h3 className="font-semibold text-slate-900">Para and Day-limit Winners</h3>
-            <p className="mt-1 text-sm text-slate-500">Compare student wins for each configured Para limit.</p>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
-                <tr>
-                  <th className="px-4 py-3">Para</th>
-                  <th className="px-4 py-3">Day Limit</th>
-                  <th className="px-4 py-3">Student Entries</th>
-                  <th className="px-4 py-3">Students Won</th>
-                  <th className="px-4 py-3">Total Amount</th>
-                </tr>
-              </thead>
-              <tbody>
-                {paraLimitSummaries.length === 0 ? (
-                  <tr><td colSpan={5} className="px-4 py-4">No Para results found.</td></tr>
-                ) : paraLimitSummaries.map((summary) => (
-                  <tr key={`${summary.para_number}-${summary.days_limit}`} className="border-t border-slate-100">
-                    <td className="px-4 py-3">Para {summary.para_number}</td>
-                    <td className="px-4 py-3">{summary.days_limit} days</td>
-                    <td className="px-4 py-3">{summary.entries}</td>
-                    <td className="px-4 py-3">{summary.winners}</td>
-                    <td className="px-4 py-3">₹{summary.reward_amount.toFixed(2)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          </div>
-
-          <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-          <div className="border-b border-slate-100 px-5 py-4">
-            <h3 className="font-semibold text-slate-900">Reward Entry Details</h3>
-            <p className="mt-1 text-sm text-slate-500">Full list of rewards matching the selected filters.</p>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
-                <tr>
-                  <th className="px-4 py-3">Student</th>
-                  <th className="px-4 py-3">Branch / Class / Section</th>
-                  <th className="px-4 py-3">Para</th>
-                  <th className="px-4 py-3">Limit</th>
-                  <th className="px-4 py-3">Days Taken</th>
-                  <th className="px-4 py-3">Performance</th>
-                  <th className="px-4 py-3">Result</th>
-                  <th className="px-4 py-3">Amount</th>
-                </tr>
-              </thead>
-              <tbody>
-                {studentRewards.map((reward) => (
-                  <tr key={reward.id} className="border-t border-slate-100">
-                    <td className="px-4 py-3">{reward.student_name}</td>
-                    <td className="px-4 py-3">{reward.branch} / {reward.class_name} / {reward.section}</td>
-                    <td className="px-4 py-3">Para {reward.para_number}</td>
-                    <td className="px-4 py-3">{reward.days_limit} days</td>
-                    <td className="px-4 py-3">{reward.no_of_days}</td>
-                    <td className="px-4 py-3">{reward.performance_type}</td>
-                    <td className="px-4 py-3">{reward.is_eligible ? "Won" : "Not eligible"}</td>
-                    <td className="px-4 py-3">₹{reward.reward_amount.toFixed(2)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          </div>
+            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+              <div className="border-b border-slate-100 px-5 py-4">
+                <h3 className="font-semibold text-slate-900">Reward Entry Details</h3>
+                <p className="mt-1 text-sm text-slate-500">Full list of rewards matching the selected filters.</p>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+                    <tr>
+                      <th className="px-4 py-3">Student</th>
+                      <th className="px-4 py-3">Branch / Class / Section</th>
+                      <th className="px-4 py-3">Para</th>
+                      <th className="px-4 py-3">Limit</th>
+                      <th className="px-4 py-3">Days Taken</th>
+                      <th className="px-4 py-3">Performance</th>
+                      <th className="px-4 py-3">Result</th>
+                      <th className="px-4 py-3">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {studentRewards.map((reward) => (
+                      <tr key={reward.id} className="border-t border-slate-100">
+                        <td className="px-4 py-3">{reward.student_name}</td>
+                        <td className="px-4 py-3">{reward.branch} / {reward.class_name} / {reward.section}</td>
+                        <td className="px-4 py-3">Para {reward.para_number}</td>
+                        <td className="px-4 py-3">{reward.days_limit} days</td>
+                        <td className="px-4 py-3">{reward.no_of_days}</td>
+                        <td className="px-4 py-3">{reward.performance_type}</td>
+                        <td className="px-4 py-3">{reward.is_eligible ? "Won" : "Not eligible"}</td>
+                        <td className="px-4 py-3">₹{reward.reward_amount.toFixed(2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </section>
         )}
 
@@ -1224,11 +1224,10 @@ const HifzRewards: React.FC = () => {
                             <td className="px-4 py-3">{reward.no_of_days}</td>
                             <td className="px-4 py-3">{reward.performance_type}</td>
                             <td className="px-4 py-3">
-                              <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${
-                                reward.is_eligible
-                                  ? "bg-emerald-50 text-emerald-700"
-                                  : "bg-slate-100 text-slate-600"
-                              }`}>
+                              <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${reward.is_eligible
+                                ? "bg-emerald-50 text-emerald-700"
+                                : "bg-slate-100 text-slate-600"
+                                }`}>
                                 {reward.is_eligible ? "Won" : "Not eligible"}
                               </span>
                             </td>
@@ -1288,7 +1287,9 @@ const HifzRewards: React.FC = () => {
                       >
                         <option value="">Select Para</option>
                         {Array.from(new Set(rules.map((rule) => rule.para_number)))
-                          .sort((a, b) => a - b)
+                          .sort((a, b) =>
+                            String(a).localeCompare(String(b), undefined, { numeric: true })
+                          )
                           .map((para) => <option key={para} value={para}>Para {para}</option>)}
                       </select>
                     </label>
@@ -1359,8 +1360,8 @@ const HifzRewards: React.FC = () => {
                         {savingReward
                           ? "Saving..."
                           : editingStudentRewardId
-                          ? "Update reward"
-                          : "Save reward"}
+                            ? "Update reward"
+                            : "Save reward"}
                       </button>
                     </div>
                   </form>
